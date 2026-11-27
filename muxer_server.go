@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -554,7 +553,7 @@ func queryVal(q url.Values, key string) string {
 }
 
 func (s *muxerServer) handle(w http.ResponseWriter, r *http.Request) {
-	name := filepath.Base(r.URL.Path)
+	name := path.Base(r.URL.Path)
 
 	switch {
 	case name == "index.m3u8":

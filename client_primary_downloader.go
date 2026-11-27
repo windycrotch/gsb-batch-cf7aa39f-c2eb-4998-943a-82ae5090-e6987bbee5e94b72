@@ -133,6 +133,7 @@ type clientPrimaryDownloader struct {
 	onDownloadSegment         ClientOnDownloadSegmentFunc
 	onDownloadPart            ClientOnDownloadPartFunc
 	onDecodeError             ClientOnDecodeErrorFunc
+	onRecovery                ClientOnRecoveryFunc
 	rp                        *clientRoutinePool
 	setTracks                 func([]*Track) (map[*Track]*clientTrack, error)
 	setLeadingTimeConv        func(ts clientTimeConv)
@@ -174,6 +175,7 @@ func (d *clientPrimaryDownloader) run(ctx context.Context) error {
 			onDownloadSegment:        d.onDownloadSegment,
 			onDownloadPart:           d.onDownloadPart,
 			onDecodeError:            d.onDecodeError,
+			onRecovery:               d.onRecovery,
 			playlistURL:              d.primaryPlaylistURL,
 			firstPlaylist:            plt,
 			rp:                       d.rp,
@@ -205,6 +207,7 @@ func (d *clientPrimaryDownloader) run(ctx context.Context) error {
 			onDownloadSegment:        d.onDownloadSegment,
 			onDownloadPart:           d.onDownloadPart,
 			onDecodeError:            d.onDecodeError,
+			onRecovery:               d.onRecovery,
 			playlistURL:              u,
 			firstPlaylist:            nil,
 			rp:                       d.rp,
@@ -236,6 +239,7 @@ func (d *clientPrimaryDownloader) run(ctx context.Context) error {
 					onDownloadSegment:        d.onDownloadSegment,
 					onDownloadPart:           d.onDownloadPart,
 					onDecodeError:            d.onDecodeError,
+					onRecovery:               d.onRecovery,
 					playlistURL:              u,
 					firstPlaylist:            nil,
 					rp:                       d.rp,

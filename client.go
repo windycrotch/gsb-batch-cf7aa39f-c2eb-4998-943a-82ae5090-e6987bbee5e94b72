@@ -41,6 +41,50 @@ type ClientOnDownloadPartFunc func(url string)
 // ClientOnDecodeErrorFunc is the prototype of Client.OnDecodeError.
 type ClientOnDecodeErrorFunc func(err error)
 
+// Recovery event types emitted by Client.OnRecovery.
+const (
+	// ClientRecoveryRealign is emitted when the target segment has slid out
+	// of the playlist window and the client re-aligns to a segment that is
+	// still available.
+	ClientRecoveryRealign = "realign"
+
+	// ClientRecoveryDegrade is emitted when the low-latency preload hint
+	// disappears and pulling falls back to the regular segment path.
+	ClientRecoveryDegrade = "degrade"
+
+	// ClientRecoveryRestore is emitted when the preload hint becomes
+	// available again and low-latency pulling is resumed.
+	ClientRecoveryRestore = "restore"
+)
+
+// ClientRecoveryEvent describes a recovery action performed by the client
+// while pulling a stream.
+type ClientRecoveryEvent struct {
+	// Type is one of ClientRecoveryRealign, ClientRecoveryDegrade or
+	// ClientRecoveryRestore.
+	Type string
+
+	// Reason is a human readable description of why the recovery happened.
+	Reason string
+
+	// FromSegmentID is the sequence number of the segment that could not be
+	// pulled anymore. It is nil when the action has no source segment.
+	FromSegmentID *int
+
+	// ToSegmentID is the sequence number of the segment from which pulling
+	// resumes. It is nil when the action has no target segment.
+	ToSegmentID *int
+
+	// MediaSequence is the EXT-X-MEDIA-SEQUENCE value of the playlist that
+	// triggered the recovery.
+	MediaSequence int
+}
+
+// ClientOnRecoveryFunc is the prototype of the function passed to OnRecovery().
+// It is called whenever the client recovers from a sliding playlist window or
+// from a disappearing/reappearing low-latency preload hint.
+type ClientOnRecoveryFunc func(ClientRecoveryEvent)
+
 // ClientOnRequestFunc is the prototype of the function passed to OnRequest().
 type ClientOnRequestFunc func(*http.Request)
 
@@ -102,6 +146,9 @@ type Client struct {
 	OnDownloadPart ClientOnDownloadPartFunc
 	// called when a non-fatal decode error occurs.
 	OnDecodeError ClientOnDecodeErrorFunc
+	// called when the client recovers from a sliding playlist window or a
+	// disappearing/reappearing low-latency preload hint.
+	OnRecovery ClientOnRecoveryFunc
 
 	//
 	// private
@@ -155,6 +202,11 @@ func (c *Client) Start() error {
 	if c.OnDecodeError == nil {
 		c.OnDecodeError = func(err error) {
 			log.Println(err.Error())
+		}
+	}
+	if c.OnRecovery == nil {
+		c.OnRecovery = func(ev ClientRecoveryEvent) {
+			log.Printf("stream recovery: %s (%s)", ev.Type, ev.Reason)
 		}
 	}
 
@@ -243,6 +295,7 @@ func (c *Client) runInner() error {
 		onDownloadSegment:         c.OnDownloadSegment,
 		onDownloadPart:            c.OnDownloadPart,
 		onDecodeError:             c.OnDecodeError,
+		onRecovery:                c.OnRecovery,
 		rp:                        rp,
 		setTracks:                 c.setTracks,
 		setLeadingTimeConv:        c.setLeadingTimeConv,
