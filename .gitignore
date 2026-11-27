@@ -10,3 +10,12 @@ vendor
 profile*.pdf
 .DS_Store
 dolly/dolly
+
+# Acceptance-test generated artifacts
+test/bin/
+test/binrace/
+test/logs/
+test/out/
+test/agents_*.json
+*.rc
+*.exe~

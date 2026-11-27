@@ -39,12 +39,16 @@ func GoTrace(
 		renderRoutines = 1
 	}
 
-	processingGroupData := make([][][2]int, renderRoutines)
-	for i := range processingGroupData {
-		processingGroupData[i] = make([][2]int, 2)
-	}
-
 	imin, imax, jmin, jmax := env.Image.GetPatch()
+
+	// Start with empty slices: any pre-filled entry would later be traced as a
+	// bogus (0, 0) pixel and every render would emit two extra out-of-patch
+	// pixels per routine. Capacity hints avoid repeated growth.
+	processingGroupData := make([][][2]int, renderRoutines)
+	estimatedPerRoutine := ((imax-imin)*(jmax-jmin))/renderRoutines + 1
+	for i := range processingGroupData {
+		processingGroupData[i] = make([][2]int, 0, estimatedPerRoutine)
+	}
 
 	var output *TracerOutput
 	if !sharePixelProgress {
@@ -91,6 +95,16 @@ func GoTrace(
 			rng := rand.New(rand.NewSource(time.Now().Unix() + rand.Int63()))
 
 			for _, point := range data {
+				// Stop tracing remaining pixels if the caller closed the
+				// cancellation channel (e.g. the agent's connection dropped).
+				if isClosable {
+					select {
+					case <-closeChan:
+						return
+					default:
+					}
+				}
+
 				i, j := point[0], point[1]
 				pixel := processPixel(i, j, width, height, samples, scene, rng)
 				if sharePixelProgress {

@@ -7,8 +7,15 @@ import (
 type RenderResponseCode string
 
 const (
-	RenderRequestAccepted                 RenderResponseCode = "RenderRequestAccepted"
-	RenderRequestTracingAlreadyInProgress                    = "RenderRequestTracingAlreadyInProgress"
+	RenderRequestAccepted RenderResponseCode = "RenderRequestAccepted"
+
+	// RenderRequestTracingAlreadyInProgress is the rejection code returned when an
+	// agent receives a new render request while a previous one is still running.
+	RenderRequestTracingAlreadyInProgress RenderResponseCode = "RenderRequestTracingAlreadyInProgress"
+
+	// RenderRequestRejected is an alias kept for readability at call sites that
+	// only care that the request was rejected (and not why).
+	RenderRequestRejected = RenderRequestTracingAlreadyInProgress
 )
 
 type WebSocketMessage struct {
@@ -27,6 +34,11 @@ type RenderRequestResponseMessage struct {
 	Type        string
 	Code        RenderResponseCode
 	OperationId string
+
+	// CurrentOperationId identifies the render operation that is currently
+	// occupying the agent when a request is rejected. It is left empty on
+	// accepted responses.
+	CurrentOperationId string
 }
 
 type PixelResultMessage struct {

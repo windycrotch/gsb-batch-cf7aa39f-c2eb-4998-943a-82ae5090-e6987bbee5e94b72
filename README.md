@@ -47,6 +47,43 @@ master --spec=/path/to/spec.json --agents=/path/to/agents.json
 
 4. Sit back and relax while image is being rendered :)
 
+### Fault tolerance
+
+The distributed renderer survives partial agent failures.
+
+**Master**
+
+- The image is cut into disjoint column patches. For every patch the master
+  records its owning agent and pixel coverage, so a pixel is owned by at most
+  one live agent at a time and is written to the final image exactly once.
+- When an agent disconnects, produces a read error, or misses its heartbeat
+  (no frame within the timeout), the master marks it dead and reassigns every
+  patch it had not finished to a still-available agent. Pixels the dead agent
+  already streamed stay valid; re-rendered duplicates are discarded rather
+  than overwriting them.
+- If every agent fails while pixels remain uncovered, the master exits with a
+  non-zero status and a readable error **without writing a partial PNG**.
+- Heartbeat timeout defaults to 45s and can be overridden for testing with
+  `GOTRACER_PONG_WAIT` (a Go duration, e.g. `GOTRACER_PONG_WAIT=3s`).
+
+**Agent**
+
+- An agent runs at most one render per connection. A second `Render` request
+  arriving while one is in progress is refused with a
+  `RenderRequestTracingAlreadyInProgress` response carrying both the rejected
+  request's operation id and the id of the operation currently running; no
+  second render is started.
+- When the running render finishes (or its connection drops and the render is
+  cancelled), the agent returns to the available state and accepts new work.
+
+**Acceptance tests**
+
+`bash test/acceptance.sh` builds the binaries and runs four end-to-end
+scenarios against local agents: killing one agent mid-render, killing all
+agents, sending duplicate requests to one agent, and simulating a frozen,
+heartbeat-silent agent. The supporting Go unit tests run with
+`go test ./...`.
+
 ### As library
 
 ```go

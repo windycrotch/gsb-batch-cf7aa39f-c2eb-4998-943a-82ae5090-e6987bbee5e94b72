@@ -1,0 +1,62 @@
+{
+  "Settings": {
+    "ShowProgress": false,
+    "RenderRoutines": 1,
+    "RenderDepth": 10
+  },
+  "Image": {
+    "OutputFile": "./test/out/duplicate.png",
+    "Width": 200,
+    "Height": 100,
+    "Samples": 1500,
+    "Patch": [
+      0,
+      100,
+      0,
+      200
+    ]
+  },
+  "Camera": {
+    "LookFrom": [
+      -2,
+      1,
+      0.5
+    ],
+    "LookAt": [
+      0,
+      0,
+      -1
+    ],
+    "UpVector": [
+      0,
+      1,
+      0
+    ],
+    "FieldOfView": 45,
+    "AspectRatio": 2,
+    "Focus": 2.69,
+    "Aperture": 0.04
+  },
+  "Objects": {
+    "Spheres": [
+      {
+        "Center": [
+          0,
+          0,
+          -1
+        ],
+        "Radius": 0.5,
+        "Surface": {
+          "Type": "Metal",
+          "Albedo": [
+            0.8,
+            0.8,
+            0.8
+          ],
+          "Fuzz": 0.1,
+          "RefIndex": 1.3
+        }
+      }
+    ]
+  }
+}
