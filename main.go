@@ -33,22 +33,23 @@ import (
 func videoHandler(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	method := r.Method
-	if method == http.MethodGet {
-		if matched, _ := regexp.MatchString(`^/video/[a-zA-Z0-9-]+/stream/?$`, path); matched {
-			controllers.ManifestFileHandler(w, r)
-			return
-		}
-		if matched, _ := regexp.MatchString(`^/video/[a-zA-Z0-9-]+/stream/[a-zA-Z0-9_-]+\.ts/?$`, path); matched {
-			controllers.TSFileHandler(w, r)
-			return
-		}
-	}
 	db, err := database.GetDBConn()
 
 	if err != nil {
 		logger.Log.Error("failed to get database connection", "error", err)
 		utils.SendError(w, http.StatusInternalServerError, "Internal Server Error")
 		return
+	}
+
+	if method == http.MethodGet {
+		if matched, _ := regexp.MatchString(`^/video/[a-zA-Z0-9-]+/stream/?$`, path); matched {
+			controllers.ManifestFileHandler(w, r, db)
+			return
+		}
+		if matched, _ := regexp.MatchString(`^/video/[a-zA-Z0-9-]+/stream/[a-zA-Z0-9_-]+\.ts/?$`, path); matched {
+			controllers.TSFileHandler(w, r, db)
+			return
+		}
 	}
 
 	if method == http.MethodPost {

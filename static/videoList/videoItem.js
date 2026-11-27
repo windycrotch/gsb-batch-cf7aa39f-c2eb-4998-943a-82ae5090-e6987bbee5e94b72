@@ -595,20 +595,27 @@ class VideoItem extends HTMLElement {
       },
     })
       .then(async (response) => {
-        if (response.ok) {
+        // The server tombstones the video before cleaning up, so from the
+        // moment the request is accepted the video is gone from the library.
+        // 409 means cleanup is incomplete but retryable: it is still removed
+        // from the list, so drop the item and surface a retry hint.
+        if (response.ok || response.status === 409) {
           this.remove();
           this.dispatchEvent(
             new CustomEvent("item-deleted", {
               bubbles: true,
               composed: true,
-              detail: { id: videoId },
+              detail: { id: videoId, cleanupPending: response.status === 409 },
             })
           );
+          if (response.status === 409) {
+            alert("Video removed, but storage cleanup is incomplete. Please delete again to retry.");
+          }
         } else {
           let errorMsg = `HTTP ${response.status} ${response.statusText}`;
           try {
             const errData = await response.json();
-            errorMsg = errData.detail || errData.message || errorMsg;
+            errorMsg = errData.error || errData.detail || errData.message || errorMsg;
           } catch (e) {}
           console.error("Error deleting video:", errorMsg);
           alert(`Failed to delete video: ${errorMsg}`);

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,7 +23,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/smithy-go"
 	"github.com/google/uuid"
 )
 
@@ -176,13 +174,13 @@ func AbortVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 		utils.SendError(w, http.StatusInternalServerError, "Internal Server Error")
 		return
 	}
-	client, err := storage.NewS3Client(r.Context())
+	store, err := utils.ObjectStore(r.Context())
 	if err != nil {
-		logger.Log.Error("failed to create S3 client to abort upload", "video_id", videoID, "error", err)
+		logger.Log.Error("failed to create object store to abort upload", "video_id", videoID, "error", err)
 		utils.SendError(w, http.StatusInternalServerError, "Internal Server Error")
 		return
 	}
-	if err := storage.AbortMultipartUpload(r.Context(), client, config.AppConfig.AppwriteBucketID, key, uploadID); err != nil {
+	if err := store.AbortMultipart(r.Context(), key, uploadID); err != nil {
 		logger.Log.Error("failed to abort multipart upload", "video_id", videoID, "error", err)
 		utils.SendError(w, http.StatusInternalServerError, "Unable to cancel upload")
 		return
@@ -210,7 +208,7 @@ func StartAbandonedUploadCleanup(db *sql.DB) {
 
 func cleanupAbandonedUploads(db *sql.DB) {
 	cutoff := time.Now().Add(-abandonedUploadTTL)
-	rows, err := db.Query(`SELECT video_id FROM videos WHERE status=$1 AND upload_initiate_time <= $2 ORDER BY upload_initiate_time ASC LIMIT 100`, types.UploadPending, cutoff)
+	rows, err := db.Query(`SELECT video_id FROM videos WHERE status=$1 AND delete_flag=0 AND upload_initiate_time <= $2 ORDER BY upload_initiate_time ASC LIMIT 100`, types.UploadPending, cutoff)
 	if err != nil {
 		logger.Log.Error("failed to find abandoned uploads", "error", err)
 		return
@@ -246,7 +244,7 @@ func cleanupAbandonedUpload(db *sql.DB, videoID string, cutoff time.Time) error 
 	defer releaseVideoLock()
 
 	var key, uploadID sql.NullString
-	err = db.QueryRowContext(ctx, `SELECT source_file_key,source_upload_id FROM videos WHERE video_id=$1 AND status=$2 AND upload_initiate_time <= $3`, videoID, types.UploadPending, cutoff).Scan(&key, &uploadID)
+	err = db.QueryRowContext(ctx, `SELECT source_file_key,source_upload_id FROM videos WHERE video_id=$1 AND status=$2 AND delete_flag=0 AND upload_initiate_time <= $3`, videoID, types.UploadPending, cutoff).Scan(&key, &uploadID)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -254,24 +252,21 @@ func cleanupAbandonedUpload(db *sql.DB, videoID string, cutoff time.Time) error 
 		return fmt.Errorf("read pending upload: %w", err)
 	}
 
-	client, err := storage.NewS3Client(ctx)
+	store, err := utils.ObjectStore(ctx)
 	if err != nil {
-		return fmt.Errorf("create S3 client: %w", err)
+		return fmt.Errorf("create object store: %w", err)
 	}
 	if key.Valid && key.String != "" && uploadID.Valid && uploadID.String != "" {
-		if err := storage.AbortMultipartUpload(ctx, client, config.AppConfig.AppwriteBucketID, key.String, uploadID.String); err != nil {
-			var apiErr smithy.APIError
-			if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "NoSuchUpload" {
-				return fmt.Errorf("abort multipart upload: %w", err)
-			}
+		if err := store.AbortMultipart(ctx, key.String, uploadID.String); err != nil {
+			return fmt.Errorf("abort multipart upload: %w", err)
 		}
 	}
 	if key.Valid && key.String != "" {
-		if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(config.AppConfig.AppwriteBucketID), Key: aws.String(key.String)}); err != nil {
+		if err := store.Delete(ctx, key.String); err != nil {
 			return fmt.Errorf("delete source object: %w", err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM videos WHERE video_id=$1 AND status=$2 AND upload_initiate_time <= $3`, videoID, types.UploadPending, cutoff); err != nil {
+	if _, err := db.ExecContext(ctx, `DELETE FROM videos WHERE video_id=$1 AND status=$2 AND delete_flag=0 AND upload_initiate_time <= $3`, videoID, types.UploadPending, cutoff); err != nil {
 		return fmt.Errorf("delete expired upload record: %w", err)
 	}
 	logger.Log.Info("abandoned upload and its storage objects deleted", "video_id", videoID)
@@ -287,7 +282,8 @@ func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 		return
 	}
 	var currentStatus types.VideoStatus
-	err = db.QueryRow(`SELECT status FROM videos WHERE video_id=$1 AND user_id=$2 AND delete_flag=0`, videoID, user.ID).Scan(&currentStatus)
+	var deleteFlag int
+	err = db.QueryRow(`SELECT status,delete_flag FROM videos WHERE video_id=$1 AND user_id=$2`, videoID, user.ID).Scan(&currentStatus, &deleteFlag)
 	if err == sql.ErrNoRows {
 		utils.SendError(w, http.StatusNotFound, "Pending upload not found")
 		return
@@ -295,6 +291,13 @@ func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	if err != nil {
 		logger.Log.Error("failed to check upload status", "video_id", videoID, "error", err)
 		utils.SendError(w, http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+	// A tombstoned video must never be advanced again: that would resurrect a
+	// video the user already deleted and start a transcode whose objects the
+	// delete path has just swept.
+	if deleteFlag != 0 {
+		utils.SendError(w, http.StatusGone, "Video has been deleted")
 		return
 	}
 	if currentStatus != types.UploadPending {
@@ -317,12 +320,19 @@ func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	var expectedSize int64
 	err = db.QueryRow(`SELECT title,source_file_key,source_file_size,source_upload_id FROM videos WHERE video_id=$1 AND user_id=$2 AND status=$3 AND delete_flag=0`, videoID, user.ID, types.UploadPending).Scan(&title, &key, &expectedSize, &uploadID)
 	if err == sql.ErrNoRows {
+		// Re-read without the delete_flag filter so a delete that landed while
+		// this request waited for the lock is reported as gone, not as a
+		// missing upload.
 		var status types.VideoStatus
-		advancedErr := db.QueryRow(`SELECT status FROM videos WHERE video_id=$1 AND user_id=$2 AND delete_flag=0`, videoID, user.ID).Scan(&status)
+		var flag int
+		advancedErr := db.QueryRow(`SELECT status,delete_flag FROM videos WHERE video_id=$1 AND user_id=$2`, videoID, user.ID).Scan(&status, &flag)
 		if advancedErr == nil {
-			if status != types.UploadPending {
+			switch {
+			case flag != 0:
+				utils.SendError(w, http.StatusGone, "Video has been deleted")
+			case status != types.UploadPending:
 				writeUploadAccepted(w)
-			} else {
+			default:
 				utils.SendError(w, http.StatusNotFound, "Pending upload not found")
 			}
 			return
@@ -434,11 +444,32 @@ func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
+		// The row was either already advanced by a concurrent completion or
+		// deleted while this request was in flight. Never start a transcode for
+		// a deleted video; the completed multipart object is reclaimed by the
+		// delete path, which holds the same lock.
+		var status types.VideoStatus
+		var flag int
+		checkErr := db.QueryRow(`SELECT status,delete_flag FROM videos WHERE video_id=$1 AND user_id=$2`, videoID, user.ID).Scan(&status, &flag)
+		if checkErr == nil && flag != 0 {
+			utils.SendError(w, http.StatusGone, "Video has been deleted")
+			return
+		}
+		if checkErr != nil && checkErr != sql.ErrNoRows {
+			logger.Log.Error("failed to re-check video after lost completion race", "video_id", videoID, "error", checkErr)
+		}
 		utils.SendError(w, http.StatusConflict, "Upload has already been confirmed")
 		return
 	}
 	writeUploadAccepted(w)
-	go downloadAndProcessVideo(context.Background(), client, key, videoID, title, db, types.UserID(user.ID))
+	// Use the lifecycle ObjectStore so a local/test harness that substituted
+	// an in-memory store sees the same objects the transcode path produces.
+	processStore, storeErr := utils.ObjectStore(context.Background())
+	if storeErr != nil {
+		logger.Log.Warn("falling back to upload S3 client for processing store", "video_id", videoID, "error", storeErr)
+		processStore = storage.NewObjectStoreWithClient(config.AppConfig.AppwriteBucketID, client)
+	}
+	go downloadAndProcessVideo(context.Background(), processStore, key, videoID, title, db, types.UserID(user.ID))
 }
 
 func writeUploadAccepted(w http.ResponseWriter) {
@@ -446,7 +477,7 @@ func writeUploadAccepted(w http.ResponseWriter) {
 	_, _ = w.Write([]byte("Video upload confirmed and processing started"))
 }
 
-func downloadAndProcessVideo(ctx context.Context, client *s3.Client, key, videoID, title string, db *sql.DB, userID types.UserID) {
+func downloadAndProcessVideo(ctx context.Context, store storage.ObjectStore, key, videoID, title string, db *sql.DB, userID types.UserID) {
 	ctx, finishProcessing, err := utils.BeginVideoProcessing(ctx, db, videoID)
 	if err != nil {
 		logger.Log.Info("video processing skipped", "video_id", videoID, "error", err)
@@ -454,7 +485,7 @@ func downloadAndProcessVideo(ctx context.Context, client *s3.Client, key, videoI
 	}
 	defer finishProcessing()
 
-	object, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(config.AppConfig.AppwriteBucketID), Key: aws.String(key)})
+	body, err := store.Get(ctx, key)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -463,8 +494,8 @@ func downloadAndProcessVideo(ctx context.Context, client *s3.Client, key, videoI
 		_ = utils.UpdateVideoStatus(db, videoID, types.ProcessingFailed)
 		return
 	}
-	defer object.Body.Close()
-	if err := os.MkdirAll("./video", 0755); err != nil {
+	defer body.Close()
+	if err := os.MkdirAll(utils.LocalSourceDir(), 0755); err != nil {
 		if ctx.Err() != nil {
 			return
 		}
@@ -472,7 +503,7 @@ func downloadAndProcessVideo(ctx context.Context, client *s3.Client, key, videoI
 		_ = utils.UpdateVideoStatus(db, videoID, types.ProcessingFailed)
 		return
 	}
-	tmpFile, err := os.Create(filepath.Join("./video", filepath.Base(key)))
+	tmpFile, err := os.Create(utils.LocalSourcePath(key))
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -485,7 +516,7 @@ func downloadAndProcessVideo(ctx context.Context, client *s3.Client, key, videoI
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpFile.Name())
 	}()
-	if _, err = io.Copy(tmpFile, object.Body); err != nil {
+	if _, err = io.Copy(tmpFile, body); err != nil {
 		logger.Log.Error("failed to download source", "error", err)
 		tmpFile.Close()
 		_ = os.Remove(tmpFile.Name())

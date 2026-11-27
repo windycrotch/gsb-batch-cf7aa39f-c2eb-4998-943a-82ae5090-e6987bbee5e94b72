@@ -61,8 +61,16 @@ window.onload = async () => {
           }
         );
 
-        if (response.status === 202) {
+        // 200: fully deleted. 409: removed from the list but storage cleanup
+        // is incomplete — retrying the same request converges. 404: no such
+        // video (or not yours). The video is gone from the list in every case
+        // where it was our video, so reload to reflect server truth.
+        if (response.status === 200) {
           deleteLink.textContent = "Deleted";
+        } else if (response.status === 409) {
+          deleteLink.textContent = "Cleanup pending — retry";
+        } else if (response.status === 404) {
+          deleteLink.textContent = "Not found";
         } else {
           deleteLink.textContent = "Error while deleting";
         }

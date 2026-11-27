@@ -60,9 +60,30 @@ Dekho is a research and study project aimed at understanding and learning about 
 
 ## Project Architecture
 
-Appwrite S3 object keys use `raw_files/<videoID><extension>`, `hls_chunks/<videoID>/<chunk>.ts`, `manifests/<videoID>.m3u8`, and `thumbnails/<videoID>.png`.
+Appwrite S3 object keys use `raw_files/<videoID><extension>`, `hls_chunks/<videoID>/<chunk>.ts`, `manifests/<videoID>.m3u8`, and `thumbnails/<videoID>.png`. Every key is scoped by a fresh UUID `videoID`, so re-uploading a file with the same name always lands in a new key space and can never resolve a previous video's objects.
 
 ![Architecture Diagram](documentation/static/dekho-architecture.excalidraw.png)
+
+### Video lifecycle and deletion semantics
+
+Deletion, transcode cancellation and upload completion converge on one observable state. A video is **live** while its `videos` row has `delete_flag=0`; every read endpoint (list, details, manifest, chunk, thumbnail) filters on that flag, so a deleted video stops being served as soon as its delete request is accepted.
+
+- `DELETE /video/<id>` tombstones the row first, then synchronously sweeps the raw source, manifest, thumbnail, all HLS chunks and any unfinished multipart upload, plus local staging files. It runs under the same per-video advisory lock as the transcode, so it never races a half-written HLS upload.
+  - `200` — fully deleted; every storage object and local artefact is gone.
+  - `409` — tombstoned and no longer served, but cleanup is incomplete; repeating the same `DELETE` retries and converges.
+  - `404` — unknown video, or a video owned by another user (identical response so ownership cannot be probed).
+- A transcode checks liveness at each stage and, on cancellation, reclaims the local temp file, chunk directory, manifest, thumbnail and any objects it already uploaded. Marking a video `ProcessingCompleted` only applies while the record is still live, so a delete that lands mid-transcode wins and leaves nothing behind.
+- `POST /video/<id>/complete` refuses to advance a deleted video (`410 Gone`) instead of starting a transcode.
+
+### Local acceptance tests
+
+`acceptance/` exercises the delete / transcode-cancel / upload-complete paths against a real PostgreSQL instance and an in-memory object store (`storage.MemoryObjectStore`), with a fake `ffmpeg`/`ffprobe`. Point it at any reachable database:
+
+```
+DEKHO_TEST_DATABASE_URL="postgres://user:pass@127.0.0.1:5432/db?sslmode=disable" go test ./acceptance/ -race
+```
+
+The suite covers: normal delete removes the video from listing/manifest/chunk/thumbnail; delete vs. transcode-completion races end in a self-consistent state; a cancelled transcode leaves no local or stored residue; a failed cleanup returns `409` and a retry converges; repeated deletes, unknown ids and cross-user deletes return stable results; and a same-name re-upload cannot read the old video's objects.
 
 ## Key Resources
 

@@ -26,8 +26,6 @@ import (
 	"video-streaming-server/storagekeys"
 	"video-streaming-server/types"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -35,6 +33,52 @@ var videoProcessingJobs = struct {
 	sync.Mutex
 	cancel map[string]context.CancelFunc
 }{cancel: make(map[string]context.CancelFunc)}
+
+// objectStoreFactory builds the ObjectStore used by the processing and deletion
+// paths. It is a package variable so local tests can substitute an in-memory
+// store without an S3 bucket.
+var objectStoreFactory = func(ctx context.Context) (storage.ObjectStore, error) {
+	return storage.NewObjectStore(ctx)
+}
+
+// SetObjectStore replaces the ObjectStore used by video processing and
+// deletion. Passing nil restores the default S3-backed store. It is meant for
+// tests and local verification harnesses.
+func SetObjectStore(store storage.ObjectStore) {
+	if store == nil {
+		objectStoreFactory = func(ctx context.Context) (storage.ObjectStore, error) {
+			return storage.NewObjectStore(ctx)
+		}
+		return
+	}
+	objectStoreFactory = func(context.Context) (storage.ObjectStore, error) {
+		return store, nil
+	}
+}
+
+// ObjectStore returns the ObjectStore used by the video lifecycle. Callers that
+// must not create one per request can pass the result down.
+func ObjectStore(ctx context.Context) (storage.ObjectStore, error) {
+	return objectStoreFactory(ctx)
+}
+
+// mediaCommand is a seam over the external ffmpeg/ffprobe binaries so a
+// cancelled-transcode scenario can be reproduced without real media encoding.
+var mediaCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+// SetMediaCommand replaces the ffmpeg/ffprobe runner. Passing nil restores the
+// real binaries. It is meant for tests and local verification harnesses.
+func SetMediaCommand(command func(ctx context.Context, name string, args ...string) ([]byte, error)) {
+	if command == nil {
+		mediaCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+		}
+		return
+	}
+	mediaCommand = command
+}
 
 func CancelVideoProcessing(videoID string) {
 	videoProcessingJobs.Lock()
@@ -128,14 +172,11 @@ func extractThumbnail(ctx context.Context, videoPath string, fileName string) (s
 	if err := os.MkdirAll(filepath.Dir(thumbnailPath), os.ModePerm); err != nil {
 		return "", fmt.Errorf("error creating thumbnail directory: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", videoPath, "-frames:v", "1", thumbnailPath)
-
-	output, err := cmd.CombinedOutput()
+	output, err := mediaCommand(ctx, "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", videoPath, "-frames:v", "1", thumbnailPath)
 
 	if err != nil {
 		return "", fmt.Errorf("error extracting thumbnail: %w, output: %s", err, string(output))
 	}
-
 	return thumbnailPath, nil
 }
 
@@ -152,7 +193,11 @@ func uploadThumbnailToStorage(ctx context.Context, videoID string, db *sql.DB) (
 		return "", fmt.Errorf("stat thumbnail: %w", err)
 	}
 	key := storagekeys.Thumbnail(videoID)
-	if err := storage.PutObject(ctx, config.AppConfig.AppwriteBucketID, key, "image/png", file, info.Size()); err != nil {
+	store, err := objectStoreFactory(ctx)
+	if err != nil {
+		return "", fmt.Errorf("create object store for thumbnail: %w", err)
+	}
+	if err := store.Put(ctx, key, "image/png", file, info.Size()); err != nil {
 		return "", err
 	}
 	thumbnailURL := "/video/" + videoID + "/thumbnail"
@@ -161,6 +206,11 @@ func uploadThumbnailToStorage(ctx context.Context, videoID string, db *sql.DB) (
 		return "", fmt.Errorf("update thumbnail URL in database: %w", err)
 	}
 	if rows, err := result.RowsAffected(); err != nil || rows == 0 {
+		// The record was tombstoned while the thumbnail was uploading. Remove
+		// the object we just wrote so the sweep cannot miss it.
+		if delErr := store.Delete(context.Background(), key); delErr != nil {
+			logger.Log.Error("failed to remove thumbnail for tombstoned video", "video_id", videoID, "error", delErr)
+		}
 		return "", context.Canceled
 	}
 	if err := os.Remove(thumbnailPath); err != nil {
@@ -207,8 +257,7 @@ func breakFile(ctx context.Context, videoPath string, videoID string, db *sql.DB
 		audioCodecAction = "aac"
 	}
 	segmentPattern := filepath.Join(hlsDirectory, videoID+"_segment_no_%d.ts")
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", videoPath, "-c:v", videoCodecAction, "-preset", "veryfast", "-c:a", audioCodecAction, "-map", "0", "-f", "segment", "-segment_time", "4", "-segment_format", "mpegts", "-segment_list", manifestPath, "-segment_list_type", "m3u8", segmentPattern)
-	output, err := cmd.CombinedOutput()
+	output, err := mediaCommand(ctx, "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", videoPath, "-c:v", videoCodecAction, "-preset", "veryfast", "-c:a", audioCodecAction, "-map", "0", "-f", "segment", "-segment_time", "4", "-segment_format", "mpegts", "-segment_list", manifestPath, "-segment_list_type", "m3u8", segmentPattern)
 	if err != nil {
 		return fmt.Errorf("break file into HLS chunks: %w, output: %s", err, string(output))
 	}
@@ -217,9 +266,9 @@ func breakFile(ctx context.Context, videoPath string, videoID string, db *sql.DB
 
 func uploadHLSAssetsToStorage(ctx context.Context, videoID string, db *sql.DB) (err error) {
 	videoProcessing := logger.Log.With("video_id", videoID)
-	client, err := storage.NewS3Client(ctx)
+	store, err := objectStoreFactory(ctx)
 	if err != nil {
-		return fmt.Errorf("create S3 client: %w", err)
+		return fmt.Errorf("create object store: %w", err)
 	}
 	defer func() {
 		if err == nil {
@@ -227,7 +276,7 @@ func uploadHLSAssetsToStorage(ctx context.Context, videoID string, db *sql.DB) (
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if cleanupErr := deleteHLSAssetsFromStorage(cleanupCtx, client, videoID); cleanupErr != nil {
+		if cleanupErr := deleteHLSAssetsFromStorage(cleanupCtx, store, videoID); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("roll back partially uploaded HLS assets: %w", cleanupErr))
 		}
 	}()
@@ -250,10 +299,7 @@ func uploadHLSAssetsToStorage(ctx context.Context, videoID string, db *sql.DB) (
 		}
 		info, err := file.Stat()
 		if err == nil {
-			_, err = client.PutObject(ctx, &s3.PutObjectInput{
-				Bucket: aws.String(config.AppConfig.AppwriteBucketID), Key: aws.String(storagekeys.HLSChunk(videoID, entry.Name())),
-				ContentType: aws.String("video/MP2T"), Body: file, ContentLength: aws.Int64(info.Size()),
-			})
+			err = store.Put(ctx, storagekeys.HLSChunk(videoID, entry.Name()), "video/MP2T", file, info.Size())
 		}
 		_ = file.Close()
 		if err != nil {
@@ -282,11 +328,7 @@ func uploadHLSAssetsToStorage(ctx context.Context, videoID string, db *sql.DB) (
 	if !videoProcessingActive(ctx, db, videoID) {
 		return context.Canceled
 	}
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(config.AppConfig.AppwriteBucketID), Key: aws.String(storagekeys.Manifest(videoID)),
-		ContentType: aws.String("application/vnd.apple.mpegurl"), Body: strings.NewReader(string(manifest)), ContentLength: aws.Int64(int64(len(manifest))),
-	})
-	if err != nil {
+	if err := store.Put(ctx, storagekeys.Manifest(videoID), "application/vnd.apple.mpegurl", strings.NewReader(string(manifest)), int64(len(manifest))); err != nil {
 		return fmt.Errorf("upload HLS manifest: %w", err)
 	}
 	if err := os.Remove(manifestPath); err != nil {
@@ -296,28 +338,12 @@ func uploadHLSAssetsToStorage(ctx context.Context, videoID string, db *sql.DB) (
 	return nil
 }
 
-func deleteHLSAssetsFromStorage(ctx context.Context, client *s3.Client, videoID string) error {
+func deleteHLSAssetsFromStorage(ctx context.Context, store storage.ObjectStore, videoID string) error {
 	var cleanupErr error
-	bucket := aws.String(config.AppConfig.AppwriteBucketID)
-	paginator := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{
-		Bucket: bucket, Prefix: aws.String(storagekeys.HLSChunkPrefix(videoID)),
-	})
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("list HLS chunks for rollback: %w", err))
-			break
-		}
-		for _, object := range page.Contents {
-			if object.Key == nil {
-				continue
-			}
-			if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: object.Key}); err != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete HLS chunk %q during rollback: %w", *object.Key, err))
-			}
-		}
+	if err := storage.DeletePrefix(ctx, store, storagekeys.HLSChunkPrefix(videoID)); err != nil {
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete HLS chunks for rollback: %w", err))
 	}
-	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: aws.String(storagekeys.Manifest(videoID))}); err != nil {
+	if err := store.Delete(ctx, storagekeys.Manifest(videoID)); err != nil {
 		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete HLS manifest during rollback: %w", err))
 	}
 	return cleanupErr
@@ -354,22 +380,41 @@ func PostUploadProcessFile(ctx context.Context, serverFileName string, fileName 
 
 	videoProcessing.Info("processing video")
 
-	extractedThumbnail, err := extractThumbnail(ctx, ("./video/" + serverFileName), fileName)
+	// cancelled reports whether transcode must stop, either because the delete
+	// request cancelled the context or because the record was tombstoned. On
+	// that path every artefact produced so far is reclaimed so a cancelled
+	// transcode leaves nothing behind.
+	cancelled := func() bool {
+		return !videoProcessingActive(ctx, db, fileName)
+	}
+	cleanupOnCancel := func() {
+		// Close/remove the downloaded source first; removeLocalProcessingArtifacts
+		// also removes it, but closing here releases the handle on Windows.
+		if errClose, _ := closeAndRemoveTmpfile(tmpFile); errClose != nil {
+			videoProcessing.Warn("error closing temporary file during cancellation cleanup", "error", errClose)
+		}
+		CleanupCancelledProcessing(fileName, serverFileName)
+	}
+
+	extractedThumbnail, err := extractThumbnail(ctx, LocalSourcePath(serverFileName), fileName)
 	thumbnailURL := ""
 
 	if err != nil {
-		if !videoProcessingActive(ctx, db, fileName) {
+		if cancelled() {
+			cleanupOnCancel()
 			return
 		}
 		videoProcessing.Error("error extracting thumbnail for video", "error", err)
 	} else {
-		if !videoProcessingActive(ctx, db, fileName) {
+		if cancelled() {
+			cleanupOnCancel()
 			return
 		}
 		videoProcessing.Debug("extracted thumbnail for video", "thumbnail", extractedThumbnail)
 		thumbnailURL, err = uploadThumbnailToStorage(ctx, fileName, db)
 		if err != nil {
-			if !videoProcessingActive(ctx, db, fileName) {
+			if cancelled() {
+				cleanupOnCancel()
 				return
 			}
 			videoProcessing.Error("error uploading thumbnail to storage", "error", err)
@@ -377,13 +422,15 @@ func PostUploadProcessFile(ctx context.Context, serverFileName string, fileName 
 		videoProcessing.Info("uploaded thumbnail to storage", "thumbnail_url", thumbnailURL)
 	}
 
-	if !videoProcessingActive(ctx, db, fileName) {
+	if cancelled() {
+		cleanupOnCancel()
 		return
 	}
-	err = breakFile(ctx, ("./video/" + serverFileName), fileName, db)
+	err = breakFile(ctx, LocalSourcePath(serverFileName), fileName, db)
 
 	if err != nil {
-		if !videoProcessingActive(ctx, db, fileName) {
+		if cancelled() {
+			cleanupOnCancel()
 			return
 		}
 		videoProcessing.Error("error breaking file into segments", "error", err)
@@ -399,16 +446,18 @@ func PostUploadProcessFile(ctx context.Context, serverFileName string, fileName 
 	}
 
 	videoProcessing.Info("broken file into segments")
-	if !videoProcessingActive(ctx, db, fileName) {
+	if cancelled() {
+		cleanupOnCancel()
 		return
 	}
 
 	errClose, errRemove := closeAndRemoveTmpfile(tmpFile)
 	if errClose != nil {
-		if !videoProcessingActive(ctx, db, fileName) {
+		if cancelled() {
+			cleanupOnCancel()
 			return
 		}
-		videoProcessing.Error("error closing temporary file", "error", err)
+		videoProcessing.Error("error closing temporary file", "error", errClose)
 		if err := UpdateVideoStatus(db, fileName, types.ProcessingFailed); err != nil {
 			log.Printf("Error updating upload status for video %s in DB: %v", fileName, err)
 		}
@@ -421,15 +470,17 @@ func PostUploadProcessFile(ctx context.Context, serverFileName string, fileName 
 	}
 
 	if errRemove != nil {
-		videoProcessing.Warn("error removing temporary file", "error", err)
+		videoProcessing.Warn("error removing temporary file", "error", errRemove)
 	}
 
-	if !videoProcessingActive(ctx, db, fileName) {
+	if cancelled() {
+		cleanupOnCancel()
 		return
 	}
 	err = uploadHLSAssetsToStorage(ctx, fileName, db)
 	if err != nil {
-		if !videoProcessingActive(ctx, db, fileName) {
+		if cancelled() {
+			cleanupOnCancel()
 			return
 		}
 		videoProcessing.Error("error uploading HLS assets to storage", "error", err)
@@ -446,11 +497,21 @@ func PostUploadProcessFile(ctx context.Context, serverFileName string, fileName 
 	}
 
 	videoProcessing.Info("uploaded HLS assets to storage")
-	if !videoProcessingActive(ctx, db, fileName) {
+	if cancelled() {
+		cleanupOnCancel()
 		return
 	}
+	// Marking the video completed is the commit point of the transcode. It only
+	// applies while the record is still live, so a delete that landed during the
+	// upload wins: the status update is rejected and every object just uploaded
+	// is reclaimed instead of leaving "completed but unservable" state behind.
 	if err := UpdateVideoStatus(db, fileName, types.ProcessingCompleted); err != nil {
+		if cancelled() {
+			cleanupOnCancel()
+			return
+		}
 		videoProcessing.Error("error updating upload status for video in DB", "error", err)
+		return
 	}
 	shared.SendEventToUser(userID, "video_status", types.VideoResponseType{
 		ID:        fileName,
@@ -461,93 +522,21 @@ func PostUploadProcessFile(ctx context.Context, serverFileName string, fileName 
 }
 
 func GetStorageObjectBytes(key string) ([]byte, error) {
-	object, err := storage.GetObject(context.Background(), config.AppConfig.AppwriteBucketID, key)
+	ctx := context.Background()
+	store, err := objectStoreFactory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer object.Body.Close()
-	return io.ReadAll(object.Body)
+	body, err := store.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	return io.ReadAll(body)
 }
 
 func GetManifestFile(_ http.ResponseWriter, videoID string) ([]byte, error) {
 	return GetStorageObjectBytes(storagekeys.Manifest(videoID))
-}
-
-func DeleteVideo(w http.ResponseWriter, _ *http.Request, db *sql.DB, videoID string) {
-	deleteLogger := logger.Log.With("video_id", videoID)
-	lockConn, err := lockVideoDeletion(context.Background(), db, videoID)
-	if err != nil {
-		deleteLogger.Error("failed to coordinate video deletion with processing", "error", err)
-		SendError(w, http.StatusInternalServerError, "Error deleting video files")
-		return
-	}
-	defer unlockVideo(lockConn, videoID)
-
-	var rawObjectKey string
-	if err := db.QueryRow(`SELECT source_file_key FROM videos WHERE video_id=$1`, videoID).Scan(&rawObjectKey); err != nil {
-		deleteLogger.Error("failed to read source object key", "error", err)
-		SendError(w, http.StatusInternalServerError, "Internal Server Error")
-		return
-	}
-	client, err := storage.NewS3Client(context.Background())
-	if err != nil {
-		deleteLogger.Error("failed to create S3 client", "error", err)
-		SendError(w, http.StatusInternalServerError, "Internal Server Error")
-		return
-	}
-	bucket := config.AppConfig.AppwriteBucketID
-	keys := []string{rawObjectKey, storagekeys.Manifest(videoID), storagekeys.Thumbnail(videoID)}
-	for _, key := range keys {
-		if key == "" {
-			continue
-		}
-		if _, err := client.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}); err != nil {
-			deleteLogger.Error("failed to delete S3 object", "object_key", key, "error", err)
-			SendError(w, http.StatusInternalServerError, "Error deleting video files")
-			return
-		}
-	}
-	chunkPrefix := storagekeys.HLSChunkPrefix(videoID)
-	paginator := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(chunkPrefix)})
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(context.Background())
-		if err != nil {
-			deleteLogger.Error("failed to list HLS chunks", "error", err)
-			SendError(w, http.StatusInternalServerError, "Error deleting video files")
-			return
-		}
-		for _, object := range page.Contents {
-			if object.Key == nil {
-				continue
-			}
-			if _, err := client.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: object.Key}); err != nil {
-				deleteLogger.Error("failed to delete HLS chunk", "object_key", *object.Key, "error", err)
-				SendError(w, http.StatusInternalServerError, "Error deleting video files")
-				return
-			}
-		}
-	}
-	localPaths := []string{
-		filepath.Join(config.AppConfig.RootPath, storagekeys.HLSChunksFolder, videoID),
-		filepath.Join(config.AppConfig.RootPath, storagekeys.ManifestsFolder, videoID+".m3u8"),
-		filepath.Join(config.AppConfig.RootPath, storagekeys.ThumbnailsFolder, videoID+".png"),
-	}
-	if rawObjectKey != "" {
-		localPaths = append(localPaths, filepath.Join("./video", filepath.Base(rawObjectKey)))
-	}
-	for _, path := range localPaths {
-		if err := os.RemoveAll(path); err != nil {
-			deleteLogger.Error("failed to remove local video processing asset", "path", path, "error", err)
-			SendError(w, http.StatusInternalServerError, "Error deleting video files")
-			return
-		}
-	}
-	if _, err := db.Exec(`DELETE FROM videos WHERE video_id=$1`, videoID); err != nil {
-		deleteLogger.Error("failed to delete database record", "error", err)
-		SendError(w, http.StatusInternalServerError, "Internal Server Error")
-		return
-	}
-	deleteLogger.Info("video and its storage objects deleted")
 }
 
 func GenerateJWT(userID string, username string) (string, error) {
@@ -619,7 +608,7 @@ func GetUserFromRequest(r *http.Request) (*types.User, error) {
 }
 
 func extractMetaData(ctx context.Context, videoPath string) (*types.FFProbeOutput, error) {
-	cmd := exec.CommandContext(ctx, "ffprobe",
+	output, err := mediaCommand(ctx, "ffprobe",
 		"-v", "error",
 		"-protocol_whitelist", "file",
 		"-show_entries", "stream=codec_name,codec_type",
@@ -628,7 +617,6 @@ func extractMetaData(ctx context.Context, videoPath string) (*types.FFProbeOutpu
 		videoPath,
 	)
 
-	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("error running ffprobe: %w", err)
 	}

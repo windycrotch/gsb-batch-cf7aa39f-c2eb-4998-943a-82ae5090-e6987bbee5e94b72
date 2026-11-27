@@ -13,6 +13,12 @@ import (
 	"video-streaming-server/utils"
 )
 
+// videoIDFromPath extracts the <id> from a /video/<id>[/] path, tolerating a
+// trailing slash so routing and lookup agree on the identifier.
+func videoIDFromPath(rawPath string) string {
+	return strings.Trim(strings.TrimPrefix(rawPath, "/video/"), "/")
+}
+
 // @desc Get All Videos
 // @route GET /video
 func GetVideos(w http.ResponseWriter, r *http.Request, db *sql.DB) {
@@ -108,7 +114,7 @@ func GetVideos(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 // @desc Get a Video
 // @route GET /video/[id]
 func GetVideo(w http.ResponseWriter, r *http.Request, db *sql.DB) {
-	videoId := r.URL.Path[len("/video/"):]
+	videoId := videoIDFromPath(r.URL.Path)
 
 	user, err := utils.GetUserFromRequest(r)
 
@@ -126,7 +132,9 @@ func GetVideo(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 		WHERE
 			video_id=$1
 		AND
-			user_id=$2;
+			user_id=$2
+		AND
+			delete_flag=0;
 	`)
 
 	if err != nil {
@@ -171,8 +179,18 @@ func GetVideo(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 
 // @desc Get Manifest File
 // @route GET /video/[id]/stream
-func ManifestFileHandler(w http.ResponseWriter, r *http.Request) {
+func ManifestFileHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	videoId := strings.Split(r.URL.Path[1:], "/")[1]
+	live, err := utils.VideoIsLive(r.Context(), db, videoId)
+	if err != nil {
+		logger.Log.Error("failed to look up video before serving manifest", "video_id", videoId, "error", err)
+		utils.SendError(w, http.StatusInternalServerError, "Unable to retrieve video manifest")
+		return
+	}
+	if !live {
+		utils.SendError(w, http.StatusNotFound, "Video not found")
+		return
+	}
 	if r.URL.Query().Get("inline") == "1" {
 		manifest, err := utils.GetManifestFile(w, videoId)
 		if err != nil {
@@ -198,13 +216,23 @@ func ManifestFileHandler(w http.ResponseWriter, r *http.Request) {
 
 // @desc Get TS File
 // @route GET /video/[id]/stream/[id].ts
-func TSFileHandler(w http.ResponseWriter, r *http.Request) {
+func TSFileHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if len(parts) != 4 {
 		utils.SendError(w, http.StatusNotFound, "Segment not found")
 		return
 	}
 	videoID, segmentName := parts[1], parts[3]
+	live, err := utils.VideoIsLive(r.Context(), db, videoID)
+	if err != nil {
+		logger.Log.Error("failed to look up video before serving segment", "video_id", videoID, "error", err)
+		utils.SendError(w, http.StatusInternalServerError, "Unable to retrieve video segment")
+		return
+	}
+	if !live {
+		utils.SendError(w, http.StatusNotFound, "Segment not found")
+		return
+	}
 	url, err := storage.PresignGet(r.Context(), config.AppConfig.AppwriteBucketID, storagekeys.HLSChunk(videoID, segmentName))
 	if err != nil {
 		logger.Log.Error("failed to presign HLS chunk", "video_id", videoID, "segment", segmentName, "error", err)
@@ -218,14 +246,13 @@ func TSFileHandler(w http.ResponseWriter, r *http.Request) {
 func ThumbnailHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	path := strings.TrimSuffix(r.URL.Path, "/")
 	videoID := strings.TrimSuffix(strings.TrimPrefix(path, "/video/"), "/thumbnail")
-	var exists bool
-	err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM videos WHERE video_id=$1 AND delete_flag=0)`, videoID).Scan(&exists)
+	live, err := utils.VideoIsLive(r.Context(), db, videoID)
 	if err != nil {
 		logger.Log.Error("failed to look up video for thumbnail", "video_id", videoID, "error", err)
 		utils.SendError(w, http.StatusInternalServerError, "Unable to retrieve thumbnail")
 		return
 	}
-	if !exists {
+	if !live {
 		utils.SendError(w, http.StatusNotFound, "Thumbnail not found")
 		return
 	}
@@ -242,7 +269,7 @@ func ThumbnailHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 // @desc Update Video Details
 // @route UPDATE
 func UpdateHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
-	videoId := r.URL.Path[len("/video/"):]
+	videoId := videoIDFromPath(r.URL.Path)
 	user, err := utils.GetUserFromRequest(r)
 	if err != nil {
 		logger.Log.Error("failed to decode request body", "error", err)
@@ -272,7 +299,9 @@ func UpdateHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 		WHERE
 			video_id=$3
 		AND
-			user_id=$4;
+			user_id=$4
+		AND
+			delete_flag=0;
 	`)
 
 	if err != nil {
@@ -307,35 +336,56 @@ func UpdateHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 
 // @desc Delete the video
 // @route DELETE /video/[id]
+//
+// The video is tombstoned before cleanup starts, so once this handler has
+// accepted the request the video is no longer listed and no longer served by
+// the manifest, chunk or thumbnail endpoints. Cleanup then runs synchronously
+// under the same advisory lock as the transcode, so the response can report
+// "fully deleted" separately from "tombstoned, retry the cleanup":
+//
+//   - 200: record tombstoned, every storage object and local artefact removed
+//   - 409: record tombstoned, cleanup incomplete; repeat the same DELETE to retry
+//   - 404: unknown video, or a video owned by a different user
 func DeleteHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {
-	videoId := r.URL.Path[len("/video/"):]
+	videoId := videoIDFromPath(r.URL.Path)
 
-	updateStatement, err := db.Prepare(`
-		UPDATE
-			videos
-		SET
-			delete_flag=$1
-			WHERE
-			video_id=$2;
-	`)
-
+	user, err := utils.GetUserFromRequest(r)
 	if err != nil {
-		logger.Log.Error("failed to prepare update statement", "error", err)
-		utils.SendError(w, http.StatusInternalServerError, "Internal Server Error")
+		logger.Log.Error("failed to get user from request for delete", "error", err)
+		utils.SendError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	if strings.TrimSpace(videoId) == "" {
+		utils.SendError(w, http.StatusBadRequest, "Missing video id")
 		return
 	}
 
-	_, err = updateStatement.Exec(1, videoId)
-
+	store, err := utils.ObjectStore(r.Context())
 	if err != nil {
-		logger.Log.Error("failed to execute update statement", "error", err)
-		utils.SendError(w, http.StatusInternalServerError, "Internal Server Error")
+		logger.Log.Error("failed to create object store for deletion", "video_id", videoId, "error", err)
+		utils.SendError(w, http.StatusServiceUnavailable, "Error deleting video files")
 		return
 	}
-	utils.CancelVideoProcessing(videoId)
 
+	result := utils.DeleteVideoForUser(r.Context(), db, store, videoId, user.ID)
+	switch result.Outcome {
+	case utils.DeleteCompleted:
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	case utils.DeletePending:
+		logger.Log.Warn("video deletion did not fully clean up; retry is safe", "video_id", videoId, "error", result.Err)
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"status": "cleanup_incomplete",
+			"error":  "Video was removed from your library but storage cleanup is incomplete; retry the delete request",
+		})
+	case utils.DeleteNotFound:
+		utils.SendError(w, http.StatusNotFound, "Video not found")
+	default:
+		utils.SendError(w, http.StatusInternalServerError, "Internal Server Error")
+	}
+}
+
+func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusAccepted)
-
-	go utils.DeleteVideo(w, r, db, videoId)
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(payload)
 }
