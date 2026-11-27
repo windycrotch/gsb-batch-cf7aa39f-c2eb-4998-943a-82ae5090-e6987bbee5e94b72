@@ -125,6 +125,19 @@ func (c *Canvas) IsLooping() bool {
 
 // RecordGIF starts recording the specified number of rendered frames into an animated GIF file at path.
 // If opts is nil, default recording options are used.
+//
+// Recording is session based: each call starts a fresh session that collects
+// only frames actually drawn and shown to the window afterwards. Consecutive
+// draws that produce identical pixels (for example repeated redraws while the
+// loop is paused) do not advance the recording and are not added as duplicate
+// frames. Calling RecordGIF again while a previous session is still collecting
+// discards the previous session's unexported frames; the two sessions never mix.
+//
+// When a session reaches frames, it stops collecting and is encoded in the
+// background. opts.OnComplete of that session is then invoked with the session's
+// own path and the encoding error, so notifications from overlapping recordings
+// remain distinguishable. A failed write is reported the same way and does not
+// prevent later recordings from working.
 func (c *Canvas) RecordGIF(path string, frames int, opts ...*GIFOptions) {
 	var opt *GIFOptions
 	if len(opts) > 0 && opts[0] != nil {
@@ -133,7 +146,9 @@ func (c *Canvas) RecordGIF(path string, frames int, opts ...*GIFOptions) {
 	c.recorder.start(path, frames, opt)
 }
 
-// IsRecordingGIF returns true if a GIF recording is currently in progress.
+// IsRecordingGIF returns true if a GIF recording is currently collecting frames.
+// It returns false once the target frame count has been reached, even if the
+// background encoding of the file is still in progress.
 func (c *Canvas) IsRecordingGIF() bool {
 	return c.recorder.isRecording()
 }

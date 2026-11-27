@@ -22,18 +22,39 @@ type GIFOptions struct {
 	// Dither enables Floyd-Steinberg dithering when converting RGBA frames to paletted images.
 	// Default is true.
 	Dither *bool
-	// OnComplete is an optional callback invoked when GIF encoding finishes.
+	// OnComplete is an optional callback invoked when this recording's GIF
+	// encoding finishes. It is captured per recording when recording starts,
+	// so overlapping recordings each report through their own callback with
+	// their own path and error. It may be called from a background goroutine.
 	OnComplete func(path string, err error)
 }
 
+// gifRecording is a single, self-contained recording session. Every field that
+// identifies the result (path, options, collected frames) lives on the session
+// so that overlapping or back-to-back recordings can never observe or
+// contaminate one another.
+type gifRecording struct {
+	path   string
+	target int
+	opts   *GIFOptions
+	frames []*image.RGBA
+	// lastFrame is the most recently accepted frame. It is used to suppress
+	// duplicate captures of an unchanged canvas (e.g. repeated redraws while
+	// the animation loop is paused).
+	lastFrame *image.RGBA
+}
+
+func (rec *gifRecording) full() bool {
+	return len(rec.frames) >= rec.target
+}
+
+// gifRecorder owns the currently active recording session. Only one session
+// collects frames at a time; starting a new one abandons the previous session
+// together with whatever it had collected but not yet exported.
 type gifRecorder struct {
-	mu             sync.Mutex
-	active         bool
-	path           string
-	targetFrames   int
-	capturedFrames []*image.RGBA
-	opts           *GIFOptions
-	frameRate      int
+	mu        sync.Mutex
+	current   *gifRecording
+	frameRate int
 }
 
 func newGIFRecorder(frameRate int) *gifRecorder {
@@ -42,55 +63,113 @@ func newGIFRecorder(frameRate int) *gifRecorder {
 	}
 }
 
+// start begins a new recording session. Any in-progress session is discarded
+// so that its frames are never counted towards the new recording.
 func (r *gifRecorder) start(path string, frames int, opts *GIFOptions) {
+	if frames < 1 {
+		frames = 1
+	}
+
+	// Snapshot the options so later mutation of the caller's struct (for
+	// example swapping OnComplete for a second recording) cannot change which
+	// callback a session reports through.
+	var optsCopy *GIFOptions
+	if opts != nil {
+		c := *opts
+		optsCopy = &c
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.path = path
-	r.targetFrames = frames
-	r.capturedFrames = make([]*image.RGBA, 0, frames)
-	r.opts = opts
-	r.active = true
+	r.current = &gifRecording{
+		path:   path,
+		target: frames,
+		opts:   optsCopy,
+		frames: make([]*image.RGBA, 0, frames),
+	}
 }
 
 func (r *gifRecorder) isRecording() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.active
+	return r.current != nil
 }
 
-// capture copies the current context RGBA image and triggers encoding when targetFrames is reached.
+// capture offers the currently rendered context image to the active session.
+// A frame only advances the session when it differs from the previously
+// captured frame, so redrawing an unchanged canvas (for instance a single
+// Redraw while paused) neither inflates the frame count nor adds duplicates.
+// When the session reaches its target it is detached from the recorder and
+// encoded in the background.
 func (r *gifRecorder) capture(ctx *Context) {
-	r.mu.Lock()
-	if !r.active {
-		r.mu.Unlock()
-		return
-	}
-
 	src := ctx.Image().(*image.RGBA)
-	// Deep copy the pixel buffer
-	bounds := src.Bounds()
-	frameCopy := image.NewRGBA(bounds)
-	copy(frameCopy.Pix, src.Pix)
-	r.capturedFrames = append(r.capturedFrames, frameCopy)
 
-	if len(r.capturedFrames) >= r.targetFrames {
-		r.active = false
-		captured := r.capturedFrames
-		r.capturedFrames = nil
-		path := r.path
-		opts := r.opts
-		frameRate := r.frameRate
+	r.mu.Lock()
+	rec := r.current
+	if rec == nil {
 		r.mu.Unlock()
-
-		go func() {
-			err := saveCapturedFramesAsGIF(path, captured, frameRate, opts)
-			if opts != nil && opts.OnComplete != nil {
-				opts.OnComplete(path, err)
-			}
-		}()
 		return
 	}
+	if framesEqual(rec.lastFrame, src) {
+		// Same pixels as the last accepted frame: not a new displayed frame.
+		r.mu.Unlock()
+		return
+	}
+
+	frameCopy := cloneRGBA(src)
+	rec.frames = append(rec.frames, frameCopy)
+	rec.lastFrame = frameCopy
+
+	if !rec.full() {
+		r.mu.Unlock()
+		return
+	}
+
+	// The session is complete, so it is no longer collecting frames even
+	// though the file is still being written.
+	r.current = nil
+	captured := rec.frames
+	rec.frames = nil
+	rec.lastFrame = nil
+	path := rec.path
+	opts := rec.opts
+	frameRate := r.frameRate
 	r.mu.Unlock()
+
+	go func() {
+		err := saveCapturedFramesAsGIF(path, captured, frameRate, opts)
+		// The callback is bound to this session's own path and options, so
+		// notifications from concurrent recordings remain distinguishable.
+		if opts != nil && opts.OnComplete != nil {
+			opts.OnComplete(path, err)
+		}
+	}()
+}
+
+// cloneRGBA returns a deep copy of src's pixel buffer.
+func cloneRGBA(src *image.RGBA) *image.RGBA {
+	dst := image.NewRGBA(src.Bounds())
+	copy(dst.Pix, src.Pix)
+	return dst
+}
+
+// framesEqual reports whether a and b describe exactly the same image.
+func framesEqual(a, b *image.RGBA) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Bounds() != b.Bounds() {
+		return false
+	}
+	if len(a.Pix) != len(b.Pix) {
+		return false
+	}
+	for i := range a.Pix {
+		if a.Pix[i] != b.Pix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func saveCapturedFramesAsGIF(path string, frames []*image.RGBA, frameRate int, opts *GIFOptions) error {
