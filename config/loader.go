@@ -165,8 +165,9 @@ func defaults() *Config {
 			LogLevel: "info",
 		},
 		RTMP: RTMPConfig{
-			Listen:    ":1935",
-			ChunkSize: 4096,
+			Listen:           ":1935",
+			ChunkSize:        4096,
+			HandshakeTimeout: 10 * time.Second,
 		},
 		RTSP: RTSPConfig{
 			Listen:       ":554",

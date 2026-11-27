@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/im-pingo/liveforge/config"
 	"github.com/im-pingo/liveforge/core"
@@ -54,7 +55,7 @@ func (m *Module) Init(s *core.Server) error {
 	slog.Info("listening", "module", "rtmp", "proto", proto, "addr", cfg.RTMP.Listen)
 
 	m.wg.Add(1)
-	go m.acceptLoop(cfg.RTMP.ChunkSize, cfg.RTMP.SkipTracker)
+	go m.acceptLoop(cfg.RTMP.ChunkSize, cfg.RTMP.SkipTracker, cfg.RTMP.HandshakeTimeout)
 
 	return nil
 }
@@ -83,7 +84,7 @@ func (m *Module) Close() error {
 // Hub returns the stream hub managed by this module.
 func (m *Module) Hub() *core.StreamHub { return m.hub }
 
-func (m *Module) acceptLoop(chunkSize int, skipCfg *config.SkipTrackerConfig) {
+func (m *Module) acceptLoop(chunkSize int, skipCfg *config.SkipTrackerConfig, handshakeTimeout time.Duration) {
 	defer m.wg.Done()
 
 	for {
@@ -104,11 +105,11 @@ func (m *Module) acceptLoop(chunkSize int, skipCfg *config.SkipTrackerConfig) {
 			continue
 		}
 		m.wg.Add(1)
-		go m.handleConn(conn, chunkSize, skipCfg)
+		go m.handleConn(conn, chunkSize, skipCfg, handshakeTimeout)
 	}
 }
 
-func (m *Module) handleConn(conn net.Conn, chunkSize int, skipCfg *config.SkipTrackerConfig) {
+func (m *Module) handleConn(conn net.Conn, chunkSize int, skipCfg *config.SkipTrackerConfig, handshakeTimeout time.Duration) {
 	defer m.wg.Done()
 	defer m.server.ReleaseConn()
 
@@ -121,7 +122,7 @@ func (m *Module) handleConn(conn net.Conn, chunkSize int, skipCfg *config.SkipTr
 		m.connsMu.Unlock()
 	}()
 
-	if err := ServerHandshake(conn); err != nil {
+	if err := ServerHandshakeWithTimeout(conn, handshakeTimeout); err != nil {
 		slog.Error("handshake failed", "module", "rtmp", "error", err)
 		conn.Close()
 		return

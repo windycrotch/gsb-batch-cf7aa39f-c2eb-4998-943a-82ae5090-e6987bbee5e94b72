@@ -115,8 +115,15 @@ func (h *Handler) handleMessage(msg *Message) error {
 		if len(msg.Payload) < 4 {
 			return fmt.Errorf("invalid SetChunkSize payload")
 		}
-		size := int(binary.BigEndian.Uint32(msg.Payload))
-		h.cr.SetChunkSize(size)
+		size := binary.BigEndian.Uint32(msg.Payload)
+		// Reject out-of-range chunk sizes with a protocol error instead of
+		// accepting values that would stall or over-buffer the read loop.
+		if size < MinChunkSize || size > MaxChunkSize {
+			return fmt.Errorf("protocol error: SetChunkSize %d out of range [%d, %d]", size, MinChunkSize, MaxChunkSize)
+		}
+		if err := h.cr.SetChunkSize(int(size)); err != nil {
+			return fmt.Errorf("protocol error: %w", err)
+		}
 		return nil
 
 	case MsgWindowAckSize:
@@ -394,6 +401,12 @@ func (h *Handler) handleMediaMessage(msg *Message) error {
 	}
 
 	if frame != nil {
+		// A stale publisher that was replaced by a newer connection must not
+		// touch the new generation: terminate before its frames can reach the
+		// ring buffer or its sequence headers can rewrite media info.
+		if h.publisher != nil && stream.Publisher() != h.publisher {
+			return fmt.Errorf("RTMP publisher no longer owns stream %s", h.streamKey)
+		}
 		// Update publisher's MediaInfo when sequence headers arrive.
 		// Copy-on-write: build a new snapshot and publish it atomically so
 		// concurrent readers (RTSP/WebRTC/HTTP subscribers) never observe a

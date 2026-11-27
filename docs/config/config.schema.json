@@ -80,7 +80,7 @@
     },
     "rtmp": {
       "type": "object", "additionalProperties": false,
-      "properties": {"enabled": {"type": "boolean"}, "listen": {"type": "string"}, "chunk_size": {"type": "integer", "minimum": 1}, "tls": {"$ref": "#/$defs/nullable_boolean"}, "skip_tracker": {"$ref": "#/$defs/skip_tracker"}}
+      "properties": {"enabled": {"type": "boolean"}, "listen": {"type": "string"}, "chunk_size": {"type": "integer", "minimum": 1}, "handshake_timeout": {"$ref": "#/$defs/duration", "description": "Maximum time a connection may take to complete the RTMP handshake before it is closed."}, "tls": {"$ref": "#/$defs/nullable_boolean"}, "skip_tracker": {"$ref": "#/$defs/skip_tracker"}}
     },
     "rtsp": {
       "type": "object", "additionalProperties": false,

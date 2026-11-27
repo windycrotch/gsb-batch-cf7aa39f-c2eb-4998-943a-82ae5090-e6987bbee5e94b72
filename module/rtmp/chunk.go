@@ -27,6 +27,21 @@ type chunkHeader struct {
 	messageActive            bool
 }
 
+// Protocol sanity bounds. Values outside these ranges indicate a broken or
+// malicious peer; the connection is terminated with a protocol error rather
+// than allowed to reserve unbounded memory or stall the read loop.
+const (
+	// MinChunkSize is the smallest chunk size a peer may declare. Zero would
+	// make chunk reassembly spin without consuming data.
+	MinChunkSize = 1
+	// MaxChunkSize is the largest chunk size a peer may declare (16 MiB).
+	MaxChunkSize = 16 * 1024 * 1024
+	// MaxMessageSize is the largest declared message length accepted in a
+	// chunk message header (8 MiB). Larger declarations are rejected before
+	// any payload is buffered.
+	MaxMessageSize = 8 * 1024 * 1024
+)
+
 // ChunkReader reads RTMP chunks from a stream and reassembles messages.
 type ChunkReader struct {
 	r         io.Reader
@@ -45,9 +60,15 @@ func NewChunkReader(r io.Reader, chunkSize int) *ChunkReader {
 	}
 }
 
-// SetChunkSize updates the chunk size for reading.
-func (cr *ChunkReader) SetChunkSize(size int) {
+// SetChunkSize updates the chunk size for reading. It returns a protocol
+// error when size falls outside [MinChunkSize, MaxChunkSize]; the invalid
+// value is not applied.
+func (cr *ChunkReader) SetChunkSize(size int) error {
+	if size < MinChunkSize || size > MaxChunkSize {
+		return fmt.Errorf("chunk size %d out of range [%d, %d]", size, MinChunkSize, MaxChunkSize)
+	}
 	cr.chunkSize = size
+	return nil
 }
 
 // ReadMessage reads chunks until a complete message is assembled.
@@ -69,6 +90,11 @@ func (cr *ChunkReader) ReadMessage() (*Message, error) {
 
 		continuation := header.messageActive
 		if continuation && chunkFmt != chunkFmt3 {
+			// A compressed header for a new message on a CSID whose previous
+			// message is still incomplete is a protocol violation. Drop the
+			// partial buffer so no half-assembled message lingers.
+			delete(cr.buffers, csid)
+			header.messageActive = false
 			return nil, fmt.Errorf("chunk stream %d: received fmt %d while message is incomplete", csid, chunkFmt)
 		}
 		if err := cr.readMessageHeader(chunkFmt, header, continuation); err != nil {
@@ -149,6 +175,9 @@ func (cr *ChunkReader) readMessageHeader(chunkFmt uint8, h *chunkHeader, continu
 		}
 		timestamp := uint32(buf[0])<<16 | uint32(buf[1])<<8 | uint32(buf[2])
 		h.length = uint32(buf[3])<<16 | uint32(buf[4])<<8 | uint32(buf[5])
+		if h.length > MaxMessageSize {
+			return fmt.Errorf("message length %d exceeds limit %d", h.length, MaxMessageSize)
+		}
 		h.typeID = buf[6]
 		h.streamID = binary.LittleEndian.Uint32(buf[7:11])
 
@@ -173,6 +202,9 @@ func (cr *ChunkReader) readMessageHeader(chunkFmt uint8, h *chunkHeader, continu
 		}
 		delta := uint32(buf[0])<<16 | uint32(buf[1])<<8 | uint32(buf[2])
 		h.length = uint32(buf[3])<<16 | uint32(buf[4])<<8 | uint32(buf[5])
+		if h.length > MaxMessageSize {
+			return fmt.Errorf("message length %d exceeds limit %d", h.length, MaxMessageSize)
+		}
 		h.typeID = buf[6]
 
 		h.hasExtendedTimestamp = delta == 0xFFFFFF

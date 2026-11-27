@@ -30,12 +30,15 @@ func TestHandshake(t *testing.T) {
 	}
 }
 
-// clientHandshake simulates an RTMP client handshake.
+// clientHandshake simulates an RTMP client handshake using the simple scheme
+// (C1 version field is all zeros, as real simple-handshake clients send).
 func clientHandshake(conn net.Conn) error {
 	// Send C0 + C1
 	c0c1 := make([]byte, 1+1536)
 	c0c1[0] = 3 // version
 	rand.Read(c0c1[1:])
+	// Simple handshake: the version field (C1 bytes 4-7) must be zero.
+	copy(c0c1[5:9], []byte{0, 0, 0, 0})
 
 	if _, err := conn.Write(c0c1); err != nil {
 		return err

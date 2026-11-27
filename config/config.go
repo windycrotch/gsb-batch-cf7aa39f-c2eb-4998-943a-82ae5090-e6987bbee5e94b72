@@ -117,11 +117,12 @@ type RateLimitConfig struct {
 
 // RTMPConfig holds RTMP module settings.
 type RTMPConfig struct {
-	Enabled     bool               `yaml:"enabled"`
-	Listen      string             `yaml:"listen"`
-	ChunkSize   int                `yaml:"chunk_size"`
-	TLS         *bool              `yaml:"tls,omitempty"` // nil=follow global, true=force on, false=force off
-	SkipTracker *SkipTrackerConfig `yaml:"skip_tracker,omitempty"`
+	Enabled          bool               `yaml:"enabled"`
+	Listen           string             `yaml:"listen"`
+	ChunkSize        int                `yaml:"chunk_size"`
+	HandshakeTimeout time.Duration      `yaml:"handshake_timeout"`
+	TLS              *bool              `yaml:"tls,omitempty"` // nil=follow global, true=force on, false=force off
+	SkipTracker      *SkipTrackerConfig `yaml:"skip_tracker,omitempty"`
 }
 
 // RTSPConfig holds RTSP module settings.

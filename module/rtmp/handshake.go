@@ -1,6 +1,7 @@
 package rtmp
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,13 +9,19 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 )
 
 const handshakeSize = 1536
 
+// DefaultHandshakeTimeout bounds how long a connection may take to complete
+// the RTMP handshake. Half-open or stalled handshakes are aborted once the
+// deadline passes so they cannot hold connection slots indefinitely.
+const DefaultHandshakeTimeout = 10 * time.Second
+
 // RTMP handshake keys for HMAC-SHA256 digest verification.
 var (
-	genuineFPKey = []byte("Genuine Adobe Flash Player 001") // 30 bytes
+	genuineFPKey  = []byte("Genuine Adobe Flash Player 001")       // 30 bytes
 	genuineFMSKey = []byte("Genuine Adobe Flash Media Server 001") // 36 bytes
 
 	// Full 68-byte server key (36 + 32 random bytes from spec)
@@ -45,7 +52,35 @@ var (
 
 // ServerHandshake performs the RTMP server-side handshake.
 // Tries complex handshake first (HMAC-SHA256 digest); falls back to simple if C1 has no digest.
+// The whole exchange is bounded by DefaultHandshakeTimeout.
 func ServerHandshake(conn net.Conn) error {
+	return ServerHandshakeWithTimeout(conn, DefaultHandshakeTimeout)
+}
+
+// ServerHandshakeWithTimeout performs the RTMP server-side handshake and
+// aborts the connection if the peer does not complete it within timeout.
+// A timeout <= 0 selects DefaultHandshakeTimeout. The deadline is cleared
+// before returning so the subsequent command loop is not time-bounded.
+func ServerHandshakeWithTimeout(conn net.Conn, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = DefaultHandshakeTimeout
+	}
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return fmt.Errorf("set handshake deadline: %w", err)
+	}
+
+	if err := serverHandshake(conn); err != nil {
+		return err
+	}
+
+	// Handshake succeeded: the command phase is long-lived, clear the deadline.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear handshake deadline: %w", err)
+	}
+	return nil
+}
+
+func serverHandshake(conn net.Conn) error {
 	// Read C0 (1 byte) + C1 (1536 bytes)
 	c0c1 := make([]byte, 1+handshakeSize)
 	if _, err := io.ReadFull(conn, c0c1); err != nil {
@@ -68,6 +103,13 @@ func ServerHandshake(conn net.Conn) error {
 		s1 = makeS1Complex()
 		s2 = makeS2Complex(c1, digestOffset)
 	} else {
+		// A peer that signals the complex scheme (non-zero version field in
+		// C1) but presents no valid digest is malformed; reject it instead of
+		// silently downgrading. A zero version field marks the simple
+		// handshake, which remains supported.
+		if !isSimpleHandshakeC1(c1) {
+			return fmt.Errorf("C1 carries no valid digest")
+		}
 		// Simple handshake fallback
 		s1 = make([]byte, handshakeSize)
 		rand.Read(s1)
@@ -92,6 +134,12 @@ func ServerHandshake(conn net.Conn) error {
 	}
 
 	return nil
+}
+
+// isSimpleHandshakeC1 reports whether c1 uses the simple-handshake form,
+// identified by an all-zero version field (bytes 4-7).
+func isSimpleHandshakeC1(c1 []byte) bool {
+	return len(c1) >= 8 && bytes.Equal(c1[4:8], []byte{0, 0, 0, 0})
 }
 
 // findDigest tries to locate the HMAC-SHA256 digest in a C1/S1 packet.
