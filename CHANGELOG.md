@@ -9,7 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_No changes yet._
+### Added
+
+- **`hls.FilterPlaylist(p *MasterPlaylist, opts ...Option) (*MasterPlaylist, error)`** — applies filter/transform/inject options to an already-parsed playlist and returns a new playlist, leaving the input untouched. `Filter` now delegates to it (parse → `FilterPlaylist` → `Serialize`), separating the three stages so a single parse can be shared across concurrent calls without one call's URI rewrites or injected tracks leaking into another.
+- **`hls.WithInjectIFrame(p)` / `manifest.WithHLSInjectIFrame(p)`** — append an `#EXT-X-I-FRAME-STREAM-INF` entry after filtering. The injected URI passes through the same absolute-URI, CDN, token, and signer transforms as surviving I-frame streams.
+
+### Fixed
+
+- **HLS filtering is idempotent under repeated or concurrent application.** Injected variants, audio/subtitle tracks, and I-frames are upserted by identity (URI + bandwidth for streams; type + group + language + URI for media renditions) instead of appended blindly, so re-running the same filter on its own output no longer duplicates tracks or appends the auth token twice. `WithAudioLabelByLanguage` skips injected audio tracks even when their language matches, so a dub's `NAME` is never overwritten.
+- **`ErrNoVariantsRemain` is returned (never a partial manifest)** when no video variant survives; a playlist whose only video comes from an injected variant is still considered valid.
 
 ---
 

@@ -306,6 +306,7 @@ out, err := manifest.Filter(content,
 | `WithHLSInjectVariant(p)` | Append a variant stream after filtering |
 | `WithHLSInjectAudioTrack(p)` | Append an `#EXT-X-MEDIA AUDIO` track after filtering |
 | `WithHLSInjectSubtitle(p)` | Append an `#EXT-X-MEDIA SUBTITLES` track after filtering |
+| `WithHLSInjectIFrame(p)` | Append an `#EXT-X-I-FRAME-STREAM-INF` entry after filtering |
 | `WithHLSVariantSubtitleGroup(id)` | Set `SUBTITLES="id"` on all surviving variants |
 
 ### DASH-only filter options

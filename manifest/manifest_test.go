@@ -822,3 +822,73 @@ func TestFilter_Unified_AudioLabelByLanguage_DASH(t *testing.T) {
 		t.Fatal("DASH fixture expected to contain audio AdaptationSet with lang=\"tg\"")
 	}
 }
+
+// ---- Combined inject + rewrite + clear-audio via unified API ----
+
+// TestFilter_HLS_CombinedInjectAndRewrite drives injected audio, subtitle, and
+// I-frame streams through the unified API and asserts each receives the same
+// absolute/CDN/token rewrites as surviving origin streams, that origin audio is
+// cleared, and that a second identical pass is idempotent.
+func TestFilter_HLS_CombinedInjectAndRewrite(t *testing.T) {
+	in := `#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Original",LANGUAGE="tg",URI="audio/tg.m3u8"
+#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=200000,RESOLUTION=640x360,URI="iframe/360p.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,AUDIO="a"
+video/360p.m3u8
+`
+	opts := []Option{
+		WithMaxBandwidth(5000000),
+		WithAbsoluteURIs("https://origin.example.com/bucket/"),
+		WithCDNBaseURL("https://cdn.example.com"),
+		WithAuthToken("tok123"),
+		WithClearAudioTracks(),
+		WithHLSInjectAudioTrack(hls.AudioTrackParams{GroupID: "a", Name: "Dub", Language: "en", URI: "audio/en.m3u8"}),
+		WithHLSInjectSubtitle(hls.SubtitleTrackParams{GroupID: "s", Name: "Subs", Language: "en", URI: "subs/en.m3u8"}),
+		WithHLSInjectIFrame(hls.IFrameParams{URI: "iframe/1080p.m3u8", Bandwidth: 500000, Width: 1920, Height: 1080}),
+	}
+	out, err := Filter(in, opts...)
+	if err != nil {
+		t.Fatalf("Filter: %v", err)
+	}
+	p, err := hls.Parse(out)
+	if err != nil {
+		t.Fatalf("re-parse: %v", err)
+	}
+	var all []string
+	for _, v := range p.Variants {
+		all = append(all, v.URI)
+	}
+	for _, a := range p.AudioTracks {
+		all = append(all, a.URI)
+	}
+	for _, s := range p.Subtitles {
+		all = append(all, s.URI)
+	}
+	for _, f := range p.IFrames {
+		all = append(all, f.URI)
+	}
+	for _, u := range all {
+		if !strings.HasPrefix(u, "https://cdn.example.com/") || !strings.Contains(u, "token=tok123") {
+			t.Errorf("URI %q not absolute+CDN+token rewritten", u)
+		}
+	}
+	if strings.Contains(out, "audio/tg.m3u8") {
+		t.Errorf("origin audio not cleared:\n%s", out)
+	}
+	if len(p.AudioTracks) != 1 || p.AudioTracks[0].Name != "Dub" {
+		t.Errorf("audio tracks = %+v, want only injected Dub", p.AudioTracks)
+	}
+	if len(p.IFrames) != 2 {
+		t.Errorf("iframes = %d, want 2 (origin + injected)", len(p.IFrames))
+	}
+
+	// Idempotency on second identical pass.
+	out2, err := Filter(out, opts...)
+	if err != nil {
+		t.Fatalf("second Filter: %v", err)
+	}
+	if out != out2 {
+		t.Fatalf("unified filter not idempotent\n--- first ---\n%s\n--- second ---\n%s", out, out2)
+	}
+}

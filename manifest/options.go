@@ -153,6 +153,19 @@ func WithHLSInjectSubtitle(p hls.SubtitleTrackParams) Option {
 	return hlsInjectSubtitleOption{params: p}
 }
 
+// hlsInjectIFrameOption injects an I-frame stream during HLS filtering.
+type hlsInjectIFrameOption struct {
+	hlsOnlyOption
+	params hls.IFrameParams
+}
+
+// WithHLSInjectIFrame appends an #EXT-X-I-FRAME-STREAM-INF entry to an HLS
+// playlist after filtering. The injected URI passes through the same absolute,
+// CDN, token, and signer transforms as surviving I-frame streams.
+func WithHLSInjectIFrame(p hls.IFrameParams) Option {
+	return hlsInjectIFrameOption{params: p}
+}
+
 // hlsVariantSubtitleGroupOption sets SUBTITLES= on all surviving HLS variants.
 type hlsVariantSubtitleGroupOption struct {
 	hlsOnlyOption

@@ -28,6 +28,7 @@ type filterConfig struct {
 	injectVariants    []VariantParams
 	injectAudioTracks []AudioTrackParams
 	injectSubtitles   []SubtitleTrackParams
+	injectIFrames     []IFrameParams
 	subtitleGroupID   string
 	customFilter      func(*Variant) bool
 	customTransform   func(*Variant)
@@ -120,6 +121,13 @@ func WithInjectAudioTrack(p AudioTrackParams) Option {
 // WithInjectSubtitle appends a subtitle media track to the playlist after filtering.
 func WithInjectSubtitle(p SubtitleTrackParams) Option {
 	return func(c *filterConfig) { c.injectSubtitles = append(c.injectSubtitles, p) }
+}
+
+// WithInjectIFrame appends an #EXT-X-I-FRAME-STREAM-INF entry to the playlist
+// after filtering. The injected URI passes through the same absolute-URI, CDN,
+// token, and signer transforms as surviving I-frame streams.
+func WithInjectIFrame(p IFrameParams) Option {
+	return func(c *filterConfig) { c.injectIFrames = append(c.injectIFrames, p) }
 }
 
 // WithVariantSubtitleGroup sets the SUBTITLES group ID on all surviving variant streams.
