@@ -88,6 +88,38 @@ To run code linting:
 just lint
 ```
 
+### Packaging lifecycle
+
+Packaging jobs (gpac HLS generation) are coordinated through shared state so
+that the notification API, the workers and the input deletion path agree on what
+is happening for each input:
+
+* A packaging request is admitted only when no job for the same input is already
+  queued or running. A duplicate request is merged into the in-flight job and the
+  API answers `202 Accepted`; a new job answers `201 Created` only after the
+  queue accepted the task. A queue failure answers `500`, never `201`.
+* A worker owns an input through a lease. If the worker dies, the lease expires
+  and the task can be taken over by another worker instead of blocking the input
+  forever.
+* A failed gpac run removes the partial output and records the failure. The task
+  is retried by the queue with backoff and archived (with the error) after the
+  last attempt, so failures are observable instead of silently disappearing. The
+  last known status is also available at `GET /api/v1/notifications/package/{id}`.
+* Deleting an input writes a tombstone before removing the record. Queued tasks
+  see it and never start gpac; running tasks are cancelled, and the per-input
+  output directory is removed after they stop.
+* On worker shutdown, running tasks are interrupted, their partial output is
+  removed and they are returned to the queue for a retry.
+
+Relevant environment variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GPAC_BINARY` | `gpac` | Packager executable (useful for a fake gpac in tests) |
+| `PACKAGING_LEASE_TTL` | `30s` | How long a worker owns an input without refreshing |
+| `PACKAGING_HEARTBEAT` | `5s` | Lease refresh and deletion check interval |
+
+
 ## Contributing
 
 Feel free to contribute to this project by opening issues or pull requests.

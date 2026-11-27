@@ -37,8 +37,11 @@ func NewAPICmd() *cobra.Command {
 						fx.As(new(service.OriginStore)),
 					),
 					service.NewOriginHandler,
-					service.NewNotificationHandler,
 				),
+				// The packaging manager and its shared state are used both to
+				// accept requests and to coordinate deletion with the workers.
+				service.PackagingModule,
+				fx.Provide(service.NewConfigNotificationHandler),
 				api.Module,
 			)
 

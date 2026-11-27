@@ -152,7 +152,9 @@ paths:
       summary: Get input
   /notifications/package:
     post:
-      description: Enqueue packaging job using input URL, format and ID
+      description: |-
+        Enqueue a packaging job for the given input.
+        When a packaging job for the same input is already queued or running, the request is merged into it and 202 is returned; no second job is created. 201 is returned only when a new job was reliably accepted by the queue.
       parameters:
       - description: Input ID
         in: query
@@ -163,7 +165,40 @@ paths:
       - application/json
       responses:
         "201":
-          description: Created
+          description: Packaging job accepted
+          schema:
+            $ref: '#/definitions/api.SuccessResponse'
+        "202":
+          description: Merged into an in-flight packaging job
+          schema:
+            $ref: '#/definitions/api.SuccessResponse'
+        "400":
+          description: Invalid UUID format
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Input not found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Failed to accept the packaging job
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Enqueue packing job
+  /notifications/package/{id}:
+    get:
+      description: Get the last known packaging status of an input.
+      parameters:
+      - description: Input ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
           schema:
             $ref: '#/definitions/api.SuccessResponse'
         "400":
@@ -174,5 +209,5 @@ paths:
           description: Internal server error
           schema:
             $ref: '#/definitions/api.ErrorResponse'
-      summary: Enqueue packacing job
+      summary: Get packaging status
 swagger: "2.0"

@@ -1,8 +1,10 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
+	"github.com/dionysia-dev/dionysia/internal/db"
 	"github.com/dionysia-dev/dionysia/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -178,27 +180,47 @@ func NewNotificationController(nh service.NotificationHandler) *NotificationCont
 	}
 }
 
-// @Summary Enqueue packacing job
-// @Description Enqueue packaging job using input URL, format and ID
+// @Summary Enqueue packing job
+// @Description Enqueue a packaging job for the given input.
+// @Description When a packaging job for the same input is already queued or
+// @Description running, the request is merged into it and 202 is returned; no
+// @Description second job is created. 201 is returned only when a new job was
+// @Description reliably accepted by the queue.
 // @Produce json
 // @Param id query string true "Input ID"
-// @Success 201 {object} api.SuccessResponse
+// @Success 201 {object} api.SuccessResponse "Packaging job accepted"
+// @Success 202 {object} api.SuccessResponse "Merged into an in-flight packaging job"
 // @Failure 400 {object} api.ErrorResponse "Invalid UUID format"
-// @Failure 500 {object} api.ErrorResponse "Internal server error"
+// @Failure 404 {object} api.ErrorResponse "Input not found"
+// @Failure 500 {object} api.ErrorResponse "Failed to accept the packaging job"
 // @Router /notifications/package [post]
 func (n *NotificationController) EnqueuePackaging(ctx *gin.Context) {
 	id, err := uuid.Parse(ctx.Query("id"))
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, ErrorResponse{
-			Error: Error{Message: "Invalid UUID format"},
+			Error: Error{Message: "BadRequest: invalid UUID format"},
 		})
 
 		return
 	}
 
-	if err := n.notificationHandler.PackageStream(ctx, id); err != nil {
+	err = n.notificationHandler.PackageStream(ctx, id)
+	switch {
+	case errors.Is(err, service.ErrPackagingInProgress):
+		ctx.JSON(http.StatusAccepted, SuccessResponse{
+			Message: "Packaging job already in progress, request merged",
+		})
+
+		return
+	case errors.Is(err, db.ErrNotFound):
+		ctx.JSON(http.StatusNotFound, ErrorResponse{
+			Error: Error{Message: "NotFound: input does not exist"},
+		})
+
+		return
+	case err != nil:
 		ctx.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error: Error{Message: "InternalServerError: while creating input"},
+			Error: Error{Message: "InternalServerError: failed to enqueue packaging job"},
 		})
 
 		return
@@ -206,6 +228,38 @@ func (n *NotificationController) EnqueuePackaging(ctx *gin.Context) {
 
 	ctx.JSON(http.StatusCreated, SuccessResponse{
 		Message: "Packaging job enqueued successfully",
+	})
+}
+
+// @Summary Get packaging status
+// @Description Get the last known packaging status of an input.
+// @Produce json
+// @Param id path string true "Input ID"
+// @Success 200 {object} api.SuccessResponse
+// @Failure 400 {object} api.ErrorResponse "Invalid UUID format"
+// @Failure 500 {object} api.ErrorResponse "Internal server error"
+// @Router /notifications/package/{id} [get]
+func (n *NotificationController) GetPackagingStatus(ctx *gin.Context) {
+	id, err := uuid.Parse(ctx.Param("id"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, ErrorResponse{
+			Error: Error{Message: "BadRequest: invalid UUID format"},
+		})
+
+		return
+	}
+
+	status, detail, err := n.notificationHandler.PackagingStatus(ctx, id)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error: Error{Message: "InternalServerError: failed to get packaging status"},
+		})
+
+		return
+	}
+
+	ctx.JSON(http.StatusOK, SuccessResponse{
+		Data: PackagingStatusData{Status: string(status), Detail: detail},
 	})
 }
 

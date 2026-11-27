@@ -22,8 +22,8 @@ import (
 // @description     Manage your streaming workflow
 // @BasePath  /api/v1
 
-func New(inputStore db.InputStore, nh service.NotificationHandler, oh service.OriginHandler) *gin.Engine {
-	inputController := NewInputController(service.NewInputHandler(inputStore))
+func New(inputStore db.InputStore, nh service.NotificationHandler, oh service.OriginHandler, manager *service.Manager) *gin.Engine {
+	inputController := NewInputController(service.NewInputHandlerWithManager(inputStore, manager))
 	notificationController := NewNotificationController(nh)
 	originController := NewOriginController(oh)
 
@@ -37,6 +37,7 @@ func New(inputStore db.InputStore, nh service.NotificationHandler, oh service.Or
 	v1.DELETE("/inputs/:id", inputController.DeleteInput)
 	v1.POST("/inputs/auth", inputController.Authenticate)
 	v1.POST("/notifications/package", notificationController.EnqueuePackaging)
+	v1.GET("/notifications/package/:id", notificationController.GetPackagingStatus)
 	v1.PUT("/origins", originController.UpdateOrigin)
 
 	e.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))

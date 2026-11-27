@@ -92,6 +92,12 @@ type IngestAuthData struct {
 	Action string    `json:"action" validate:"required"`
 }
 
+// PackagingStatusData is the observable state of an input packaging job.
+type PackagingStatusData struct {
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
 type OriginData struct {
 	ID      uuid.UUID `json:"id" validate:"required"`
 	Address string    `json:"address" validate:"required"`

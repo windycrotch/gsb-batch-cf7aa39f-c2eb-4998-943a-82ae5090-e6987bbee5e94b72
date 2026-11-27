@@ -127,11 +127,11 @@
         },
         "/notifications/package": {
             "post": {
-                "description": "Enqueue packaging job using input URL, format and ID",
+                "description": "Enqueue a packaging job for the given input.\nWhen a packaging job for the same input is already queued or running, the request is merged into it and 202 is returned; no second job is created. 201 is returned only when a new job was reliably accepted by the queue.",
                 "produces": [
                     "application/json"
                 ],
-                "summary": "Enqueue packacing job",
+                "summary": "Enqueue packing job",
                 "parameters": [
                     {
                         "type": "string",
@@ -143,7 +143,56 @@
                 ],
                 "responses": {
                     "201": {
-                        "description": "Created",
+                        "description": "Packaging job accepted",
+                        "schema": {
+                            "$ref": "#/definitions/api.SuccessResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid UUID format",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to accept the packaging job",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "202": {
+                        "description": "Merged into an in-flight packaging job",
+                        "schema": {
+                            "$ref": "#/definitions/api.SuccessResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Input not found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/notifications/package/{id}": {
+            "get": {
+                "description": "Get the last known packaging status of an input.",
+                "parameters": [
+                    {
+                        "description": "Input ID",
+                        "in": "path",
+                        "name": "id",
+                        "required": true,
+                        "type": "string"
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.SuccessResponse"
                         }
@@ -160,7 +209,8 @@
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     }
-                }
+                },
+                "summary": "Get packaging status"
             }
         }
     },
@@ -233,6 +283,17 @@
                     "items": {
                         "$ref": "#/definitions/api.VideoProfileData"
                     }
+                }
+            }
+        },
+        "api.PackagingStatusData": {
+            "type": "object",
+            "properties": {
+                "detail": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
                 }
             }
         },

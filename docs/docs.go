@@ -134,11 +134,12 @@ const docTemplate = `{
         },
         "/notifications/package": {
             "post": {
-                "description": "Enqueue packaging job using input URL, format and ID",
+                "description": "Enqueue a packaging job for the given input.
+When a packaging job for the same input is already queued or running, the request is merged into it and 202 is returned; no second job is created. 201 is returned only when a new job was reliably accepted by the queue.",
                 "produces": [
                     "application/json"
                 ],
-                "summary": "Enqueue packacing job",
+                "summary": "Enqueue packing job",
                 "parameters": [
                     {
                         "type": "string",
@@ -150,7 +151,57 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "201": {
-                        "description": "Created",
+                        "description": "Packaging job accepted",
+                        "schema": {
+                            "$ref": "#/definitions/api.SuccessResponse"
+                        }
+                    },
+                    "202": {
+                        "description": "Merged into an in-flight packaging job",
+                        "schema": {
+                            "$ref": "#/definitions/api.SuccessResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid UUID format",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Input not found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to accept the packaging job",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/notifications/package/{id}": {
+            "get": {
+                "description": "Get the last known packaging status of an input.",
+                "produces": [
+                    "application/json"
+                ],
+                "summary": "Get packaging status",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Input ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.SuccessResponse"
                         }
@@ -240,6 +291,17 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/api.VideoProfileData"
                     }
+                }
+            }
+        },
+        "api.PackagingStatusData": {
+            "type": "object",
+            "properties": {
+                "detail": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
                 }
             }
         },

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os/exec"
@@ -13,6 +14,9 @@ const (
 	defaultFramerate       = 24
 	defaultSegmentDuration = 3
 )
+
+// DefaultGPACBinary is the executable used when no override is configured.
+const DefaultGPACBinary = "gpac"
 
 type CommandConfig struct {
 	DefaultVideoProfiles []VideoProfile
@@ -68,10 +72,21 @@ func NewDefaultCommandConfig() *CommandConfig {
 
 type GPACCommandBuilder struct {
 	config *CommandConfig
+	binary string
 }
 
 func NewGPACCommandBuilder(config *CommandConfig) *GPACCommandBuilder {
-	return &GPACCommandBuilder{config: config}
+	return &GPACCommandBuilder{config: config, binary: DefaultGPACBinary}
+}
+
+// WithBinary overrides the packager executable. It is mainly useful to point
+// the pipeline at a different gpac build (or a fake one in tests).
+func (b *GPACCommandBuilder) WithBinary(binary string) *GPACCommandBuilder {
+	if binary != "" {
+		b.binary = binary
+	}
+
+	return b
 }
 
 func (b *GPACCommandBuilder) Build(id, address, output string, input Input) *GPACCommand {
@@ -88,22 +103,72 @@ func (b *GPACCommandBuilder) Build(id, address, output string, input Input) *GPA
 		Address: address,
 		Output:  output,
 		Input:   input,
-		Runner: func(program string, args []string) error {
-			cmd := exec.Command(program, args...)
+		Binary:  b.binary,
+		RunnerContext: func(ctx context.Context, program string, args []string) error {
+			// CommandContext kills the packager when the context is canceled,
+			// which is what stops it from writing the output directory after a
+			// deletion or a worker shutdown.
+			cmd := exec.CommandContext(ctx, program, args...)
+
 			return cmd.Run()
 		},
 	}
 }
 
+// GPACCommand describes a single gpac packaging invocation.
 type GPACCommand struct {
 	ID      string
 	Address string
 	Output  string
 	Input   Input
-	Runner  func(string, []string) error
+	// Binary is the packager executable. When empty, DefaultGPACBinary is used.
+	Binary string
+	// Runner executes the packager without a context. It is used by Execute.
+	Runner func(program string, args []string) error
+	// RunnerContext executes the packager bound to a context. It is used by
+	// ExecuteContext and takes precedence over Runner when set.
+	RunnerContext func(ctx context.Context, program string, args []string) error
 }
 
+// Execute runs the packager without a context.
 func (g *GPACCommand) Execute() error {
+	return g.run(context.Background(), false)
+}
+
+// ExecuteContext runs the packager bound to the given context, so that
+// canceling the context stops it.
+func (g *GPACCommand) ExecuteContext(ctx context.Context) error {
+	return g.run(ctx, true)
+}
+
+func (g *GPACCommand) run(ctx context.Context, useContext bool) error {
+	args := g.args()
+
+	log.Printf("Executing gpac command: %s", strings.Join(args, " "))
+
+	binary := g.Binary
+	if binary == "" {
+		binary = DefaultGPACBinary
+	}
+
+	if useContext && g.RunnerContext != nil {
+		return g.RunnerContext(ctx, binary, args)
+	}
+
+	if g.Runner != nil {
+		return g.Runner(binary, args)
+	}
+
+	if g.RunnerContext != nil {
+		return g.RunnerContext(ctx, binary, args)
+	}
+
+	cmd := exec.CommandContext(ctx, binary, args...)
+
+	return cmd.Run()
+}
+
+func (g *GPACCommand) args() []string {
 	args := []string{"-i", fmt.Sprintf("%s/%s", g.Address, g.ID)}
 
 	for i, v := range g.Input.VideoProfiles {
@@ -131,14 +196,13 @@ func (g *GPACCommand) Execute() error {
 
 	args = append(args, "-o", fmt.Sprintf("%s/%s/index.m3u8:segdur=%d:dmode=dynamic:profile=live:muxtype=ts", g.Output, g.ID, defaultSegmentDuration))
 
-	log.Printf("Executing gpac command: %s", strings.Join(args, " "))
-
-	return g.Runner("gpac", args)
+	return args
 }
 
 func NewGPACCommand(id, address, output string, input Input) *GPACCommand {
 	runner := func(program string, args []string) error {
 		cmd := exec.Command(program, args...)
+
 		return cmd.Run()
 	}
 
