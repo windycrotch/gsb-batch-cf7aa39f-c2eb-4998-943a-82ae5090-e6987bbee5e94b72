@@ -1,6 +1,7 @@
 package ffmpeg
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,13 @@ type FFProbe struct{}
 
 // Run runs an FFProbe command.
 func (f FFProbe) Run(input string) (*FFProbeResponse, error) {
+	return f.RunContext(context.Background(), input)
+}
+
+// RunContext runs an FFProbe command, stopping the probe when ctx is cancelled.
+// A cancellation is reported as ErrCancelled, so callers can treat probe and
+// encode cancellation the same way.
+func (f FFProbe) RunContext(ctx context.Context, input string) (*FFProbeResponse, error) {
 	args := []string{
 		"-i", input,
 		"-show_streams",
@@ -26,9 +34,12 @@ func (f FFProbe) Run(input string) (*FFProbeResponse, error) {
 	}
 
 	// Execute command.
-	cmd := exec.Command(ffprobeCmd, args...)
+	cmd := exec.CommandContext(ctx, ffprobeCmd, args...)
 	stdout, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ErrCancelled
+		}
 		// Cleanup ffprobe error output.
 		replacer := strings.NewReplacer("{", "", "}", "")
 		stdout := strings.TrimSpace(replacer.Replace(string(stdout)))

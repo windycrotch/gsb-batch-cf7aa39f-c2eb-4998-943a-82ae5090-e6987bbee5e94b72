@@ -8,11 +8,19 @@
           margin: 5px 0;
           width: 400px;
       }
+      .row { display: flex; gap: 8px; align-items: center; }
+      .row input { width: 200px; }
+      button { margin: 2px 4px 2px 0; }
   </style>
   <body>
     <h1>WebSocket Test Client</h1>
 
     <div class="controls">
+        <div class="row">
+            <label>Client ID</label>
+            <input id="clientId" />
+            <button id="regenId">Regenerate</button>
+        </div>
         <label for="input">Input</label>
         <input id="input" value="./demo/tears-of-steel-5s.mp4" />
 
@@ -21,7 +29,11 @@
 
         <label for="payload">Payload</label>
         <textarea id="payload" rows="6"></textarea>
-        <button id="submit">Submit</button>
+        <div>
+            <button id="submit">Submit</button>
+            <button id="cancelLatest">Cancel Latest</button>
+            <button id="query">Query My Jobs</button>
+        </div>
     </div>
 
     <h4>Log</h4>
@@ -29,7 +41,13 @@
 
     <script language="javascript" type="text/javascript">
         var wsUri = "ws://localhost:8080/ws";
+        var websocket;
         var log;
+        // A stable clientId survives reconnects: send it on every message so the
+        // daemon rebinds this browser to its earlier jobs after a drop.
+        var clientId = loadClientId();
+        // The id of the most recent encode this page started.
+        var latestJobId = null;
         var payload = {
             "format": {
                 "container": "mp4",
@@ -77,9 +95,30 @@
             }
         };
 
+        function loadClientId() {
+            var id = localStorage.getItem("ffmpegd-client-id");
+            if (!id) {
+                id = "browser-" + (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
+                localStorage.setItem("ffmpegd-client-id", id);
+            }
+            return id;
+        }
+
+        function newJobId() {
+            return "job-" + Date.now() + "-" + Math.floor(Math.random() * 1e6);
+        }
+
         function init() {
+            document.getElementById("clientId").value = clientId;
             document.getElementById("payload").textContent = JSON.stringify(payload, null, 2);
             document.getElementById("submit").addEventListener('click', onSubmit);
+            document.getElementById("cancelLatest").addEventListener('click', onCancelLatest);
+            document.getElementById("query").addEventListener('click', onQuery);
+            document.getElementById("regenId").addEventListener('click', function () {
+                clientId = "browser-" + (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
+                localStorage.setItem("ffmpegd-client-id", clientId);
+                document.getElementById("clientId").value = clientId;
+            });
             log = document.getElementById("log");
             startWebSocket();
         }
@@ -92,8 +131,17 @@
             websocket.onerror = function(evt) { onError(evt) };
         }
 
+        // Send with the stable clientId attached so the daemon can attribute the
+        // message (and any resulting status) to this browser across reconnects.
+        function send(obj) {
+            obj.clientId = clientId;
+            websocket.send(JSON.stringify(obj));
+        }
+
         function onOpen(evt) {
-            writeToScreen("CONNECTED");
+            writeToScreen("CONNECTED as " + clientId);
+            // On (re)connect, ask for any jobs this client started earlier.
+            send({ type: "query" });
         }
 
         function onClose(evt) {
@@ -111,18 +159,32 @@
         function onSubmit(evt) {
             var input = document.getElementById("input").value;
             var output = document.getElementById("output").value;
-            var payload = document.getElementById("payload").value;
-            sendPayload(input, output, payload);
+            var body = document.getElementById("payload").value;
+            latestJobId = newJobId();
+            sendPayload(input, output, body, latestJobId);
         }
 
-        function sendPayload(input, output, payload) {
-            writeToScreen("SENT: " + JSON.stringify({ type: 'encode', input: input, output: output, payload: payload }));
-            websocket.send(JSON.stringify({
-                type: 'encode',
+        function onCancelLatest(evt) {
+            // Cancel only this browser's job; the daemon rejects a foreign id.
+            send({ type: "cancel", id: latestJobId || "" });
+        }
+
+        function onQuery(evt) {
+            send({ type: "query" });
+        }
+
+        function sendPayload(input, output, body, id) {
+            writeToScreen("SENT: " + JSON.stringify({
+                type: "encode", clientId: clientId, id: id,
+                input: input, output: output, payload: body
+            }));
+            send({
+                type: "encode",
+                id: id,
                 input: input,
                 output: output,
-                payload: payload
-            }));
+                payload: body
+            });
         }
 
         function writeToScreen(message) {
