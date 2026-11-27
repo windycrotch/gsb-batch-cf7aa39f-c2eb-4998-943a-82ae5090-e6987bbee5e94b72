@@ -70,6 +70,12 @@ type cmafIngest struct {
 }
 
 func New(cfg v1alpha1.App) (app.App, error) {
+	return newWithEventStream(cfg, event.NewStream())
+}
+
+// newWithEventStream constructs a cmafIngest app with a caller-provided event stream. It exists so tests can inject a
+// deterministic, synchronous event stream; production wiring always uses New with the default asynchronous stream.
+func newWithEventStream(cfg v1alpha1.App, eventStream event.Stream) (app.App, error) {
 	if err := app.CheckAndSetDefaults(&cfg); err != nil {
 		return nil, err
 	}
@@ -91,7 +97,7 @@ func New(cfg v1alpha1.App) (app.App, error) {
 
 	app := &cmafIngest{
 		cfg:         cfg,
-		eventStream: event.NewStream(),
+		eventStream: eventStream,
 		streams:     make(map[string]*media.Presentation),
 		chunkHdrBufferPool: sync.Pool{
 			New: func() any {
@@ -267,56 +273,18 @@ func (a *cmafIngest) getOrCreateStream(name string) *media.Presentation {
 	log := a.execCtx.Logger().With("stream", name)
 	log.Info("start stream")
 
-	s := &media.Presentation{
-		Name:           name,
-		LastModifiedAt: time.Now(),
-	}
+	s := media.NewPresentation(name)
 	a.streams[name] = s
 
 	e := event.NewStreamEvent(event.StreamStartEvent, s)
 	a.eventStream.Pub(e)
 
-	go a.gcStreamAfterTimeout(name)
+	go a.gcStreamAfterTimeout(name, s.SessionID)
 	return s
 }
 
-func (a *cmafIngest) gcStreamAfterTimeout(name string) {
+func (a *cmafIngest) gcStreamAfterTimeout(name string, sessionID uint64) {
 	log := a.execCtx.Logger().With("stream", name)
-
-	a.streamsMtx.Lock()
-	s, ok := a.streams[name]
-	if !ok {
-		return
-	}
-	a.streamsMtx.Unlock()
-
-	gc := func() bool {
-		s.Lock()
-		defer s.Unlock()
-
-		lastModifiedDuration := time.Since(s.LastModifiedAt)
-		if lastModifiedDuration > a.cfg.CMAFIngest.StreamTimeout {
-			a.streamsMtx.Lock()
-			defer a.streamsMtx.Unlock()
-			delete(a.streams, name)
-
-			var e event.Event
-			for _, set := range s.SwitchingSets {
-				for _, t := range set.Tracks {
-					e = event.NewTrackEvent(event.TrackStopEvent, t)
-					a.eventStream.Pub(e)
-				}
-				e = event.NewSwitchingSetEvent(event.SwitchingSetStopEvent, set)
-				a.eventStream.Pub(e)
-			}
-			e = event.NewStreamEvent(event.StreamStopEvent, s)
-			a.eventStream.Pub(e)
-
-			return true
-		}
-
-		return false
-	}
 
 	t := time.NewTicker(a.cfg.CMAFIngest.StreamTimeout)
 	defer t.Stop()
@@ -325,12 +293,74 @@ func (a *cmafIngest) gcStreamAfterTimeout(name string) {
 		case <-a.ctx.Done():
 			return
 		case <-t.C:
-			if gc() {
+			if a.gcStreamIfTimedOut(name, sessionID) {
 				log.Info("stop stream")
 				return
 			}
 		}
 	}
+}
+
+// gcStreamIfTimedOut garbage-collects the stream identified by name/sessionID once it has been silent for longer
+// than StreamTimeout. It returns true when this GC goroutine must stop, i.e. the session was collected, it was
+// already gone, or a newer session now owns the name. It returns false when the session is still active and the
+// goroutine should keep waiting.
+//
+// The streamsMtx is always acquired before the presentation lock to keep a single, consistent lock ordering
+// (streamsMtx -> presentation) across the whole app.
+func (a *cmafIngest) gcStreamIfTimedOut(name string, sessionID uint64) bool {
+	a.streamsMtx.Lock()
+
+	s, ok := a.streams[name]
+	if !ok {
+		// already garbage collected
+		a.streamsMtx.Unlock()
+		return true
+	}
+	// Only the goroutine that belongs to the current session may collect it. A stale goroutine left over from a
+	// previous session must never touch a same-name stream that has been recreated in the meantime.
+	if s.SessionID != sessionID {
+		a.streamsMtx.Unlock()
+		return true
+	}
+
+	s.RLock()
+	lastModifiedAt := s.LastModifiedAt
+	sets := s.SwitchingSets
+	s.RUnlock()
+
+	if time.Since(lastModifiedAt) <= a.cfg.CMAFIngest.StreamTimeout {
+		a.streamsMtx.Unlock()
+		return false
+	}
+
+	delete(a.streams, name)
+	a.streamsMtx.Unlock()
+
+	// publish lifecycle events without holding the streams lock so a slow event consumer cannot block ingest
+	var e event.Event
+	for _, set := range sets {
+		for _, t := range set.Tracks {
+			e = event.NewTrackEvent(event.TrackStopEvent, t)
+			a.eventStream.Pub(e)
+		}
+		e = event.NewSwitchingSetEvent(event.SwitchingSetStopEvent, set)
+		a.eventStream.Pub(e)
+	}
+	e = event.NewStreamEvent(event.StreamStopEvent, s)
+	a.eventStream.Pub(e)
+
+	return true
+}
+
+// isCurrentSession reports whether the given presentation is still the active ingest session for its name. A
+// fragment or init segment whose presentation is no longer registered belongs to a garbage-collected session and
+// must not be written to any manifest or overwrite files of a newer same-name session.
+func (a *cmafIngest) isCurrentSession(s *media.Presentation) bool {
+	a.streamsMtx.RLock()
+	defer a.streamsMtx.RUnlock()
+	current, ok := a.streams[s.Name]
+	return ok && current == s
 }
 
 func (a *cmafIngest) getOrCreateSwitchingSet(stream *media.Presentation, name string) *media.SwitchingSet {
@@ -525,6 +555,15 @@ func (a *cmafIngest) ingestHeader(reader io.Reader, track *media.Track, pathPref
 		return err
 	}
 
+	// The stream may have been garbage collected while we were decoding/encoding. A finalized session must not
+	// publish anything (its manifest state is gone and it must not overwrite a newer same-name session's files).
+	if !a.isCurrentSession(track.SwitchingSet.Presentation) {
+		_ = fw.Abort()
+		e = event.NewInitSegmentEvent(event.InitSegmentAbortedEvent, file, track)
+		a.eventStream.Pub(e)
+		return mp4.ErrStreamFinalized
+	}
+
 	err = fw.Commit()
 	if err != nil {
 		return err
@@ -603,6 +642,13 @@ func (a *cmafIngest) ingestFragments(reader io.Reader, track *media.Track, pathP
 			if (err == io.EOF || err == io.ErrUnexpectedEOF) && chunkHdrSize == 0 {
 				// reader returned EOF and new CMAF chunk has not yet started => track finished
 				if fw != nil {
+					// do not commit a fragment belonging to a garbage-collected session
+					if !a.isCurrentSession(track.SwitchingSet.Presentation) {
+						_ = fw.Abort()
+						e = event.NewFragmentEvent(event.FragmentAbortedEvent, file, track, frag)
+						a.eventStream.Pub(e)
+						return mp4.ErrStreamFinalized
+					}
 					triedCommit = true
 					err = fw.Commit()
 					if err != nil {
@@ -692,6 +738,13 @@ func (a *cmafIngest) ingestFragments(reader io.Reader, track *media.Track, pathP
 			if mp4ff.IsSyncSampleFlags(smplFlags) {
 				// start a new fragment
 				if fw != nil {
+					// finalize the previous fragment only if its session is still active
+					if !a.isCurrentSession(track.SwitchingSet.Presentation) {
+						_ = fw.Abort()
+						e = event.NewFragmentEvent(event.FragmentAbortedEvent, file, track, frag)
+						a.eventStream.Pub(e)
+						return mp4.ErrStreamFinalized
+					}
 					triedCommit = true
 					err = fw.Commit()
 					if err != nil {
@@ -836,6 +889,9 @@ func convertIngestErr(err error) error {
 
 	case mp4.ErrTrackUninitialized:
 		return fiber.ErrPreconditionFailed
+
+	case mp4.ErrStreamFinalized:
+		return fiber.NewError(fiber.StatusConflict, "Stream Session Finalized")
 
 	default:
 		return fiber.ErrInternalServerError

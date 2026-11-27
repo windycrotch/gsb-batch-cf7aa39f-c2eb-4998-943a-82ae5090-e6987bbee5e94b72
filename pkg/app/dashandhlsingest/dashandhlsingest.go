@@ -376,39 +376,14 @@ func (a *dashAndHLSIngest) getOrCreateStream(name string) *media.Presentation {
 	log := a.execCtx.Logger().With("stream", name)
 	log.Info("start stream")
 
-	s := &media.Presentation{
-		Name:           name,
-		LastModifiedAt: time.Now(),
-	}
+	s := media.NewPresentation(name)
 	a.streams[name] = s
-	go a.gcStreamAfterTimeout(name)
+	go a.gcStreamAfterTimeout(name, s.SessionID)
 	return s
 }
 
-func (a *dashAndHLSIngest) gcStreamAfterTimeout(name string) {
+func (a *dashAndHLSIngest) gcStreamAfterTimeout(name string, sessionID uint64) {
 	log := a.execCtx.Logger().With("stream", name)
-
-	a.streamsMtx.Lock()
-	s, ok := a.streams[name]
-	if !ok {
-		return
-	}
-	a.streamsMtx.Unlock()
-
-	gc := func() bool {
-		s.Lock()
-		defer s.Unlock()
-
-		lastModifiedDuration := time.Since(s.LastModifiedAt)
-		if lastModifiedDuration > a.cfg.DASHAndHLSIngest.StreamTimeout {
-			a.streamsMtx.Lock()
-			defer a.streamsMtx.Unlock()
-			delete(a.streams, name)
-			return true
-		}
-
-		return false
-	}
 
 	t := time.NewTicker(a.cfg.DASHAndHLSIngest.StreamTimeout)
 	defer t.Stop()
@@ -417,12 +392,40 @@ func (a *dashAndHLSIngest) gcStreamAfterTimeout(name string) {
 		case <-a.ctx.Done():
 			return
 		case <-t.C:
-			if gc() {
+			if a.gcStreamIfTimedOut(name, sessionID) {
 				log.Info("stop stream")
 				return
 			}
 		}
 	}
+}
+
+// gcStreamIfTimedOut removes the stream session once it has been silent for longer than StreamTimeout. It returns
+// true when the GC goroutine must stop: the session was collected, it was already gone, or a newer same-name session
+// now owns the stream. The streamsMtx is always taken before the presentation lock to keep one lock ordering.
+func (a *dashAndHLSIngest) gcStreamIfTimedOut(name string, sessionID uint64) bool {
+	a.streamsMtx.Lock()
+	defer a.streamsMtx.Unlock()
+
+	s, ok := a.streams[name]
+	if !ok {
+		return true
+	}
+	// a stale goroutine from a previous session must never collect a newer same-name session
+	if s.SessionID != sessionID {
+		return true
+	}
+
+	s.RLock()
+	lastModifiedAt := s.LastModifiedAt
+	s.RUnlock()
+
+	if time.Since(lastModifiedAt) <= a.cfg.DASHAndHLSIngest.StreamTimeout {
+		return false
+	}
+
+	delete(a.streams, name)
+	return true
 }
 
 func supportedFileExt(ext string) bool {

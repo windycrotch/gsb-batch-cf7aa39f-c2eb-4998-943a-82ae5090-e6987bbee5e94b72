@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
@@ -32,10 +33,29 @@ var (
 	TrackNameRegex        = regexp.MustCompile("^[^,;:?'\"[\\]{}@*\\\\&#%`^+<=>|~$\\x00-\\x1F\\x7F\\t\\n\\f\\r ]+$")
 )
 
+// sessionCounter hands out unique presentation session identifiers. A new Presentation is a new ingest session:
+// when a stream is garbage collected after StreamTimeout and the same stream name is published again, it gets a
+// fresh SessionID so stale state from the previous session can never be confused with the new one.
+var sessionCounter uint64
+
+// NewPresentation creates a Presentation that belongs to a brand new ingest session.
+func NewPresentation(name string) *Presentation {
+	return &Presentation{
+		Name:           name,
+		SessionID:      atomic.AddUint64(&sessionCounter, 1),
+		LastModifiedAt: time.Now(),
+		SwitchingSets:  make(map[string]*SwitchingSet),
+	}
+}
+
 type Presentation struct {
 	sync.RWMutex
 
-	Name           string
+	Name string
+	// SessionID uniquely identifies an ingest session. It changes every time a stream is (re)created, i.e. after a
+	// timeout-based garbage collection followed by a same-name republish. State keyed by SessionID is therefore
+	// isolated across sessions even when the stream name is reused.
+	SessionID      uint64
 	LastModifiedAt time.Time
 	// CMAF defines selection sets as the next hierarchy for grouping switching sets. A mapping to AdaptationSet@group in
 	// MPEG-DASH is proposed. The DASH-IF ingest specification ignores selection sets (may be used transparently in

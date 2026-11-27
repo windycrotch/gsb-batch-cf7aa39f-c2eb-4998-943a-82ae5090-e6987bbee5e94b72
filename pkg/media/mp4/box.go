@@ -31,6 +31,7 @@ var (
 	ErrNotACMAFChunk      = errors.New("not a CMAF chunk")
 	ErrNotACMAFFragment   = errors.New("not a CMAF fragment")
 	ErrTrackUninitialized = errors.New("track is uninitialized")
+	ErrStreamFinalized    = errors.New("stream session has been finalized")
 )
 
 const (
