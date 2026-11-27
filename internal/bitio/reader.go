@@ -177,6 +177,18 @@ func (r *Reader) BytesRead() int64 {
 // gate before calling emitTaps, and readMore/SetTap use for cursor math.
 func (r *Reader) consumedBytes() int { return (r.r*8 - int(r.nbits)) >> 3 }
 
+// Err returns the sticky error the Reader latched from the underlying source, or
+// nil while the source is still healthy. A clean end of stream latches io.EOF,
+// which further reads keep returning.
+//
+// A refill reads ahead of what the caller has asked for, so it can latch an error
+// the caller never needed: a decode that finishes on already-buffered bytes leaves
+// the error behind for the next read. Callers that treat a successful operation as
+// a promise the reader is still usable (the decoder's seek landing) check Err after
+// it, so a source failure caught by read-ahead surfaces at that operation instead
+// of on an unrelated later read. Because the error is sticky, only Reset clears it.
+func (r *Reader) Err() error { return r.err }
+
 // readMore moves bytes from src into buf. It is called only when buf has no
 // loadable bytes left (r == w). It first compacts buf by dropping the
 // fully-consumed prefix, then reads one block.

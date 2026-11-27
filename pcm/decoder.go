@@ -360,13 +360,19 @@ var errSeekFrameCut = fmt.Errorf("%w: %w", flac.ErrTruncatedStream, io.ErrUnexpe
 // still lands, and reading on from there fails at the next frame that disagrees.
 //
 // A seek that fails after those two argument checks leaves the decoder in a hard-failed
-// state, whether the failure came from the source (an I/O error while probing) or from
-// the stream itself (a frame that will not decode at the landing offset, or a frame the
-// source cuts short). The error is sticky, so a subsequent Read or WriteTo returns it
-// rather than resuming from an indeterminate position. Retrying the seek, once the
-// condition that caused it is gone, clears the state. ErrInvalidSeek and
-// ErrSeekUnsupported are argument and capability errors that touch no state, so they
-// leave the decoder readable.
+// state, whether the failure came from the source (an I/O error while probing, or one a
+// read-ahead hits while decoding the landing frame) or from the stream itself (a frame
+// that will not decode at the landing offset, or a frame the source cuts short). The
+// error is sticky, so a subsequent Read or WriteTo returns it rather than resuming from
+// an indeterminate position. Retrying the seek, once the condition that caused it is
+// gone, clears the state. ErrInvalidSeek and ErrSeekUnsupported are argument and
+// capability errors that touch no state, so they leave the decoder readable.
+//
+// A successful seek leaves the decoder fully readable: it never returns nil while the
+// source has latched an error the next Read would surface. Because the decoder reads its
+// source ahead in blocks, a landing frame can decode from bytes already buffered while a
+// refill past them fails; that read-ahead failure is reported as the seek's error (in the
+// sticky state above) rather than deferred to a later Read.
 func (d *Decoder) SeekToSample(sampleIndex int64) (int64, error) {
 	if !d.seekable {
 		return 0, flac.ErrSeekUnsupported
@@ -572,6 +578,18 @@ func (d *Decoder) land(landStart, target, fs int64) (int64, error) {
 		return 0, err
 	}
 	if err := checkFrameStreamInfo("Decoder.SeekToSample", &d.frame, d.info); err != nil {
+		return 0, err
+	}
+	// A frame.Decode can finish from bytes the reader already buffered while a
+	// speculative refill ran past them and hit a source error, latching it on d.br.
+	// Returning success here would be a lie: the very next Read would surface that
+	// stale error even on a source that has since recovered, so a seek that reports
+	// the target must have left the reader healthy. Surface the latch as the seek's
+	// failure instead; seekFailed then makes it sticky and recoverable. A latched
+	// io.EOF is the benign end-of-stream the read-ahead reached after the landed
+	// frame (the common last-frame landing): the next Read must report io.EOF
+	// normally, so it is not a failure.
+	if err := d.br.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return 0, err
 	}
 	d.packFrame(false) // seeked is set above, so no hashing
