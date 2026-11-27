@@ -56,7 +56,8 @@ type IMEController interface {           // implemented by the host window syste
 
 IME composition arrives through EventSource's OnIMECompositionStart/Update/End; `IMEState.Cursor` is
 `{-1, -1}` when the IME hides the caret (`HasCursor`). Every IMEController method and `RequestRedraw` are safe from
-any goroutine.
+any goroutine. `IMESession` (`NewIMESession`) is the reusable coordinator that owns the composition lifecycle,
+mutex-protects its state, and drops mid-rune or out-of-range `IMEDeleteSurroundingEvent` requests whole.
 
 ### Opaque Handles (8 bytes, zero alloc, GC-safe)
 

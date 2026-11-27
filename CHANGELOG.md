@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`IMESession` IME composition coordinator** (`ime_session.go`), a reusable owner of the
+  begin/update/commit/cancel, focus-disable and delete-surrounding lifecycle that UI frameworks can
+  embed instead of reimplementing it.
+  - Wires an `IMEController` to an `EventSource` (composition start/update/end) and, when present, its
+    optional `IMEEventSource` (`OnIMECanceled`, `OnIMEDisabled`, `OnIMEDeleteSurrounding`).
+  - Invariants: after a cancel or platform disable, late composition updates cannot re-enter the
+    composing state and preedit text is never committed; `CommitComposition` only takes effect on an
+    active composition, so duplicate or unstarted commits are rejected without touching the committed
+    text.
+  - `HandleDeleteSurrounding` treats `Before`/`After` as UTF-8 byte counts: out-of-range or mid-rune
+    requests are dropped whole instead of partially deleting, and successful deletions republish the
+    updated `IMESurroundingText`.
+  - All state transitions are mutex-protected (safe from any goroutine and from the platform event
+    thread); unsupported `IMECapabilities` degrade to no-ops. `WithCommitHandler` delivers accepted
+    commits to a consumer callback.
+
 ### Changed
 
 - **Go floor raised to 1.27** (`go.mod` `go 1.27.0`). The go line follows the support window N/N−1: 1.25 has reached
