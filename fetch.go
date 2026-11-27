@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/m314dev/m314ss/srt"
 	"github.com/m314dev/subapi"
@@ -31,6 +32,22 @@ import (
 
 // ErrNoMatch means every candidate was either unavailable or failed to align.
 var ErrNoMatch = errors.New("no subtitle matched this video")
+
+// defaultSourceFailures is how many hard failures one source gets across a
+// Fetch before it is skipped for the rest of it. A source that keeps erroring
+// must not be able to stall the request while the sources behind it never run.
+const defaultSourceFailures = 3
+
+// Translator is the paid translation half of a SubDL pro client. *subapi.SubDL
+// satisfies it; tests use a fake so the fallback can be exercised without a
+// key or a live service.
+type Translator interface {
+	TranslateEp(ctx context.Context, nID, targetLang, tone string, season, episode int) (subapi.Job, error)
+	WaitTranslation(ctx context.Context, id string, every time.Duration) (subapi.Job, error)
+	DownloadTranslation(ctx context.Context, job subapi.Job) ([]byte, error)
+}
+
+var _ Translator = (*subapi.SubDL)(nil)
 
 // Client searches sources in order and returns the first subtitle the audio
 // agrees with.
@@ -40,6 +57,12 @@ type Client struct {
 	// How many candidates to download from one source before moving on.
 	// Downloads are the metered thing on opensubtitles. 0 means 3.
 	MaxTriesPerSource int
+
+	// How many hard failures (Find errors or failed candidate downloads) one
+	// source may accumulate across a Fetch before the rest of that source is
+	// skipped for it. Rejections by the audio gate don't count: a reachable
+	// source serving subtitles for another cut is healthy. 0 means 3.
+	MaxSourceFailures int
 
 	// What candidates get verified against. Build it with Listen. nil skips
 	// verification and just returns the first thing that downloads.
@@ -52,7 +75,7 @@ type Client struct {
 	// in other languages, verified the same way, and machine translated into
 	// the one asked for. Costs a credit and a wait, so it's opt in. Needs a
 	// SubDL pro key.
-	TranslateWith *subapi.SubDL
+	TranslateWith Translator
 
 	// Languages to try for the translation fallback. Empty means english
 	// first, then anything.
@@ -90,12 +113,23 @@ type Result struct {
 // them, so put the cheapest source first. If nothing matches the error wraps
 // ErrNoMatch. That is a normal outcome, not a failure: ship without a
 // subtitle rather than attach a wrong one.
+//
+// A cancelled context is reported as the context's own error, never as
+// ErrNoMatch: once cancelled, no new search, download or paid translation
+// starts, and a download that finishes after the cancellation is discarded
+// rather than returned.
 func (c *Client) Fetch(ctx context.Context, q subapi.Query) (Result, error) {
-	res, err := c.search(ctx, q)
-	if err == nil || c.TranslateWith == nil || q.Lang == "" || !errors.Is(err, ErrNoMatch) {
+	st := newFetchState(c.maxSourceFailures())
+	res, err := c.search(ctx, q, st)
+	if err == nil {
+		return res, nil
+	}
+	// A cancelled request stays a cancellation, even if no candidate matched
+	// before it. The fallback costs money and must never run on a dead ctx.
+	if ctx.Err() != nil || c.TranslateWith == nil || q.Lang == "" || !errors.Is(err, ErrNoMatch) {
 		return res, err
 	}
-	return c.translateFallback(ctx, q, err)
+	return c.translateFallback(ctx, q, err, st)
 }
 
 // translateFallback handles a title with no subtitle in the language we want.
@@ -110,7 +144,7 @@ func (c *Client) Fetch(ctx context.Context, q subapi.Query) (Result, error) {
 // next step, but subdl's endpoint wants a media_url its own servers can fetch
 // and the video never leaves the caller's machine. See subapi.SubDL.Transcribe
 // if you do have a public URL.
-func (c *Client) translateFallback(ctx context.Context, q subapi.Query, prev error) (Result, error) {
+func (c *Client) translateFallback(ctx context.Context, q subapi.Query, prev error, st *fetchState) (Result, error) {
 	langs := c.FallbackLangs
 	if len(langs) == 0 {
 		langs = []string{"EN", ""}
@@ -121,15 +155,19 @@ func (c *Client) translateFallback(ctx context.Context, q subapi.Query, prev err
 		if strings.EqualFold(lang, q.Lang) {
 			continue // already tried
 		}
-		if ctx.Err() != nil {
-			return Result{}, ctx.Err()
+		// Paid work is only allowed while the caller still wants the result.
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
 		}
 
 		alt := q
 		alt.Lang = lang
 		c.logf("no %s subtitle; trying %s", q.Lang, langName(lang))
-		res, err := c.search(ctx, alt)
+		res, err := c.search(ctx, alt, st)
 		if err != nil {
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
 			errs = append(errs, err)
 			continue
 		}
@@ -138,9 +176,17 @@ func (c *Client) translateFallback(ctx context.Context, q subapi.Query, prev err
 			c.logf("%s: %s: verified but has no id to translate", res.Source, res.Release)
 			continue
 		}
+		// The search may have finished on a context that has since been
+		// cancelled; translating is a paid call, so re-check first.
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 
 		out, err := c.translate(ctx, res, q.Lang, q)
 		if err != nil {
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
 			c.logf("translating %s: %v", res.Release, err)
 			errs = append(errs, err)
 			continue
@@ -151,6 +197,9 @@ func (c *Client) translateFallback(ctx context.Context, q subapi.Query, prev err
 }
 
 func (c *Client) translate(ctx context.Context, res Result, lang string, q subapi.Query) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	s := c.TranslateWith
 	job, err := s.TranslateEp(ctx, res.ID, strings.ToUpper(lang), c.Tone, q.Season, q.Episode)
 	if err != nil {
@@ -164,6 +213,11 @@ func (c *Client) translate(ctx context.Context, res Result, lang string, q subap
 	}
 	data, err := s.DownloadTranslation(ctx, done)
 	if err != nil {
+		return Result{}, err
+	}
+	// A download already in flight when the ctx was cancelled may still hand
+	// back bytes; they are not a result the caller is still waiting for.
+	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 
@@ -229,7 +283,49 @@ func langName(lang string) string {
 	return strings.ToUpper(lang)
 }
 
-func (c *Client) search(ctx context.Context, q subapi.Query) (Result, error) {
+// fetchState tracks per-source hard failures across the whole Fetch, including
+// every pass the translation fallback makes. A source that keeps failing is
+// skipped once it reaches the cap instead of being retried without bound.
+type fetchState struct {
+	cap      int
+	failures map[string]int
+}
+
+func newFetchState(cap int) *fetchState {
+	if cap <= 0 {
+		cap = defaultSourceFailures
+	}
+	return &fetchState{cap: cap, failures: make(map[string]int)}
+}
+
+// failed records a hard failure against src and reports whether it has now
+// used up its budget.
+func (s *fetchState) failed(src string) bool {
+	s.failures[src]++
+	return s.failures[src] >= s.cap
+}
+
+// skipped reports whether src has already exhausted its failure budget.
+func (s *fetchState) skipped(src string) bool {
+	return s.failures[src] >= s.cap
+}
+
+// success clears a source's streak: one good response proves it is reachable
+// again, so later failures start a new count rather than an ever-growing one.
+func (s *fetchState) success(src string) {
+	if s.failures[src] > 0 {
+		s.failures[src] = 0
+	}
+}
+
+func (c *Client) maxSourceFailures() int {
+	if c.MaxSourceFailures <= 0 {
+		return defaultSourceFailures
+	}
+	return c.MaxSourceFailures
+}
+
+func (c *Client) search(ctx context.Context, q subapi.Query, st *fetchState) (Result, error) {
 	tries := c.MaxTriesPerSource
 	if tries <= 0 {
 		tries = 3
@@ -238,12 +334,28 @@ func (c *Client) search(ctx context.Context, q subapi.Query) (Result, error) {
 
 	var errs []error
 	for _, src := range c.Sources {
-		candidates, err := src.Find(ctx, q)
-		if err != nil {
-			logf("%s: search failed: %v", src.Name(), err)
-			errs = append(errs, fmt.Errorf("%s: %w", src.Name(), err))
+		// No new work of any kind on a cancelled request.
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		if st.skipped(src.Name()) {
+			logf("%s: skipped, failure budget exhausted", src.Name())
 			continue
 		}
+
+		candidates, err := src.Find(ctx, q)
+		if err != nil {
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
+			logf("%s: search failed: %v", src.Name(), err)
+			errs = append(errs, fmt.Errorf("%s: %w", src.Name(), err))
+			if st.failed(src.Name()) {
+				logf("%s: too many failures, skipping remaining candidates", src.Name())
+			}
+			continue
+		}
+		st.success(src.Name())
 		if len(candidates) == 0 {
 			logf("%s: nothing for this title", src.Name())
 			continue
@@ -254,16 +366,28 @@ func (c *Client) search(ctx context.Context, q subapi.Query) (Result, error) {
 			if used >= tries {
 				break
 			}
-			if ctx.Err() != nil {
-				return Result{}, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return Result{}, err
 			}
 			data, err := cand.Fetch(ctx)
+			// The download may have been in flight when the context was
+			// cancelled. Its bytes must never be accepted as a result, even
+			// if the source handed them back without noticing the cancel.
+			if cerr := ctx.Err(); cerr != nil {
+				return Result{}, cerr
+			}
 			if err != nil {
 				// e.g. a season pack without our episode. costs a download
 				// but not worth stopping for.
 				logf("%s: %s: %v", src.Name(), cand.Release, err)
 				errs = append(errs, err)
 				used++
+				if st.failed(src.Name()) {
+					logf("%s: too many failures, skipping remaining candidates", src.Name())
+				}
+				if st.skipped(src.Name()) {
+					break
+				}
 				continue
 			}
 			used++
@@ -290,6 +414,9 @@ func (c *Client) search(ctx context.Context, q subapi.Query) (Result, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if len(errs) > 0 {
 		return Result{}, fmt.Errorf("%w (%v)", ErrNoMatch, errors.Join(errs...))
 	}

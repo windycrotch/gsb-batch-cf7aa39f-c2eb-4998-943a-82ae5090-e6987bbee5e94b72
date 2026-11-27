@@ -303,6 +303,17 @@ This means the machine holding the video still performs the audio analysis, whil
 
 With `"translate": true` in the request (and a SubDL Pro key on the server), a title with no subtitle in the language asked for falls back to translation. A subtitle in another language is verified against the audio the usual way, then SubDL machine-translates it (told the season and episode, which it needs for a season pack). The translation is checked against the audio too. If it is too thin to pass on its own, it is only returned when its cue times are the verified file's (at least 80% of its cues within 0.1 s). A season pack's id can stand for every episode in it, so a translation of some other episode is dropped, not shipped. Off by default, since each translation costs a credit.
 
+### Status codes and cancellation
+
+`POST /subtitle` distinguishes three outcomes instead of collapsing them:
+
+* `200` — a verified (or translated) subtitle, with its sync information.
+* `404` — every source was reachable but no candidate matched the video (`ErrNoMatch`). A normal outcome: ship without a subtitle.
+* `499` — the request context was cancelled before an answer was ready. Once cancelled, no new candidate search, download or paid translation starts, and a download that nevertheless completes is discarded rather than returned.
+* `502`/`504` — other upstream or deadline errors.
+
+A source whose searches or downloads keep failing has a bounded failure budget (`MaxSourceFailures`, default 3): once exhausted it is skipped for the rest of the request and the remaining sources still run. Audio-gate rejections do not count against it — a reachable source serving subtitles for another cut is healthy. The translation fallback only runs when nothing matched and the context is still alive, so a cancellation is never reported as a no-match and never triggers a paid translation.
+
 ## Current limitations
 
 m314ss is still young and the matcher will continue to be tested and tuned against more material.

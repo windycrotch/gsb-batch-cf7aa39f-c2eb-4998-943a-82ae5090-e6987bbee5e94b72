@@ -2,6 +2,7 @@ package subtitles
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -14,6 +15,12 @@ import (
 	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 )
+
+// StatusClientClosedRequest is nginx's code for a client that gave up before
+// the answer was ready. net/http has no constant for it; it must stay distinct
+// from 404 (no match) and 502 (upstream failure) so callers can tell a
+// cancellation apart from either.
+const StatusClientClosedRequest = 499
 
 // Request is the body of POST /subtitle.
 //
@@ -64,8 +71,6 @@ type Response struct {
 //
 // No auth here. Put it behind whatever already authenticates your callers.
 func Handler(sources []subapi.Source, logger *log.Logger) http.Handler {
-	mux := http.NewServeMux()
-
 	// AI routes are subdl's, so they only exist if one is configured.
 	var pro *subapi.SubDL
 	for _, s := range sources {
@@ -74,6 +79,13 @@ func Handler(sources []subapi.Source, logger *log.Logger) http.Handler {
 			break
 		}
 	}
+	return handlerWith(sources, pro, pro, logger)
+}
+
+// handlerWith lets tests hand in a fake translator while the AI proxy routes
+// still mount only for a real *subapi.SubDL.
+func handlerWith(sources []subapi.Source, translator Translator, pro *subapi.SubDL, logger *log.Logger) http.Handler {
+	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /subtitle", func(w http.ResponseWriter, r *http.Request) {
 		var req Request
@@ -89,8 +101,8 @@ func Handler(sources []subapi.Source, logger *log.Logger) http.Handler {
 		if len(req.Onsets) > 0 {
 			c.Speech = &Speech{Onsets: req.Onsets, Windows: req.Windows}
 		}
-		if req.Translate && pro != nil {
-			c.TranslateWith = pro
+		if req.Translate && translator != nil {
+			c.TranslateWith = translator
 			c.Tone = req.Tone
 		}
 		if logger != nil {
@@ -102,11 +114,18 @@ func Handler(sources []subapi.Source, logger *log.Logger) http.Handler {
 			Season: req.Season, Episode: req.Episode, Lang: req.Lang,
 		})
 		if err != nil {
-			if errors.Is(err, ErrNoMatch) {
+			switch {
+			case errors.Is(err, context.Canceled):
+				// The caller went away. This is not a missing subtitle and
+				// not an upstream failure.
+				httpError(w, StatusClientClosedRequest, "client request cancelled")
+			case errors.Is(err, context.DeadlineExceeded):
+				httpError(w, http.StatusGatewayTimeout, err.Error())
+			case errors.Is(err, ErrNoMatch):
 				httpError(w, http.StatusNotFound, err.Error())
-				return
+			default:
+				httpError(w, http.StatusBadGateway, err.Error())
 			}
-			httpError(w, http.StatusBadGateway, err.Error())
 			return
 		}
 
