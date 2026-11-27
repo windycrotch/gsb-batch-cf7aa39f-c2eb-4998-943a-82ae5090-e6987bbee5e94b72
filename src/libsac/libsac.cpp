@@ -545,9 +545,15 @@ void FrameCoder::Unpredict()
 void FrameCoder::Encode()
 {
   if (cfg.mt_mode && numchannels_>1)  {
-    std::vector <std::jthread> threads;
+    // futures (instead of detached jthreads) rethrow a channel failure on get():
+    // a failure in any channel makes the whole frame fail, no partial output
+    std::vector <std::future<void>> threads;
+    threads.reserve(numchannels_);
     for (int ch=0;ch<numchannels_;ch++)
-      threads.emplace_back(std::jthread(&FrameCoder::EncodeMonoFrame,this,ch,numsamples_));
+      threads.emplace_back(std::async(
+        std::launch::async,&FrameCoder::EncodeMonoFrame,this,ch,numsamples_));
+    for (auto &thr : threads)
+      thr.get();
   } else
     for (int ch=0;ch<numchannels_;ch++) EncodeMonoFrame(ch,numsamples_);
 }
@@ -555,9 +561,14 @@ void FrameCoder::Encode()
 void FrameCoder::Decode()
 {
   if (cfg.mt_mode && numchannels_>1) {
-    std::vector <std::jthread> threads;
+    // same contract as Encode(): any channel failure fails the whole frame
+    std::vector <std::future<void>> threads;
+    threads.reserve(numchannels_);
     for (int ch=0;ch<numchannels_;ch++)
-      threads.emplace_back(std::jthread(&FrameCoder::DecodeMonoFrame,this,ch,numsamples_));
+      threads.emplace_back(std::async(
+        std::launch::async,&FrameCoder::DecodeMonoFrame,this,ch,numsamples_));
+    for (auto &thr : threads)
+      thr.get();
   } else
     for (int ch=0;ch<numchannels_;ch++)
       DecodeMonoFrame(ch,numsamples_);
@@ -609,6 +620,8 @@ int FrameCoder::ReadBlockHeader(std::fstream &file, std::vector<SacProfile::Fram
 {
   uint8_t buf[32];
   file.read(reinterpret_cast<char*>(buf),18);
+  if (file.gcount()!=18 || !file)
+    throw SacCodecError("truncated block header (unexpected end of .sac file)");
 
   framestats[ch].blocksize=BitUtils::get32LH(buf);
   framestats[ch].mean=static_cast<int32_t>(BitUtils::get32LH(buf+4));
@@ -619,6 +632,37 @@ int FrameCoder::ReadBlockHeader(std::fstream &file, std::vector<SacProfile::Fram
   else framestats[ch].enc_mapped=false;
   framestats[ch].maxbpn=flag&0xff;
   return 18;
+}
+
+void FrameCoder::CheckBlockHeader(int ch,uint32_t remaining_samples,
+                                  std::streamoff file_left,uint32_t frame_numsamples) const
+{
+  // block header / payload consistency: the per-channel payload length must be
+  // a non-negative amount of bytes that actually fits into the remaining file
+  if (framestats[ch].blocksize<0)
+    throw SacCodecError("corrupt block header: negative block size");
+  if (static_cast<std::streamoff>(framestats[ch].blocksize)>file_left)
+    throw SacCodecError("corrupt block header: payload extends past end of file");
+
+  // the frame-level sample count must agree with the decode loop's budget
+  if (frame_numsamples==0)
+    throw SacCodecError("corrupt frame header: frame with zero samples");
+  if (frame_numsamples>remaining_samples)
+    throw SacCodecError(
+      "corrupt frame header: frame sample count exceeds the remaining number of samples to decode");
+  if (static_cast<uint32_t>(framesize_) && frame_numsamples>static_cast<uint32_t>(framesize_))
+    throw SacCodecError("corrupt frame header: frame sample count exceeds maximum frame size");
+
+  // residuals of at most 24-bit PCM fit in 31 bits; a larger bpn can only come
+  // from a corrupt header and would shift garbage inside the bitplane coder
+  if (framestats[ch].maxbpn>30)
+    throw SacCodecError("corrupt block header: bitplane count out of range");
+  if (framestats[ch].minval>framestats[ch].maxval)
+    throw SacCodecError("corrupt block header: min value greater than max value");
+  const int64_t range=
+    static_cast<int64_t>(framestats[ch].maxval)-static_cast<int64_t>(framestats[ch].minval)+1;
+  if (range>MAX_VALUE_RANGE)
+    throw SacCodecError("corrupt block header: value range implausibly large");
 }
 
 void FrameCoder::WriteEncoded(AudioFile &fout)
@@ -636,18 +680,38 @@ void FrameCoder::WriteEncoded(AudioFile &fout)
   }
 }
 
-void FrameCoder::ReadEncoded(AudioFile &fin)
+void FrameCoder::ReadEncoded(AudioFile &fin,uint32_t remaining_samples)
 {
   uint8_t buf[8];
   fin.file.read(reinterpret_cast<char*>(buf),4);
-  numsamples_=BitUtils::get32LH(buf);
+  if (fin.file.gcount()!=4 || !fin.file)
+    throw SacCodecError("truncated frame header (unexpected end of .sac file)");
+  const uint32_t frame_numsamples=BitUtils::get32LH(buf);
+  numsamples_=static_cast<int>(frame_numsamples);
+
   std::vector <uint8_t>profile_buf(profile_size_bytes_);
   fin.file.read(reinterpret_cast<char*>(&profile_buf[0]),profile_size_bytes_);
+  if (fin.file.gcount()!=static_cast<std::streamsize>(profile_size_bytes_) || !fin.file)
+    throw SacCodecError("truncated frame profile (unexpected end of .sac file)");
   DecodeProfile(base_profile,profile_buf);
+
+  const std::streampos curpos=fin.file.tellg();
+  fin.file.seekg(0,std::ios_base::end);
+  const std::streamoff file_left=fin.file.tellg()-curpos;
+  fin.file.seekg(curpos);
 
   for (int ch=0;ch<numchannels_;ch++) {
     ReadBlockHeader(fin.file, framestats, ch);
+    // file_left is conservative: it still contains the headers/payloads of the
+    // remaining channels and frames, so the block payload must fit into it
+    CheckBlockHeader(ch,remaining_samples,file_left,frame_numsamples);
+    const std::streamoff before=fin.file.tellg();
     fin.ReadData(encoded[ch].GetBuf(),framestats[ch].blocksize);
+    if (fin.file.gcount()!=static_cast<std::streamsize>(framestats[ch].blocksize) || !fin.file)
+      throw SacCodecError("truncated block payload (unexpected end of .sac file)");
+    const std::streamoff consumed=fin.file.tellg()-before;
+    if (consumed!=static_cast<std::streamoff>(framestats[ch].blocksize))
+      throw SacCodecError("block header/payload size mismatch");
   }
 }
 
@@ -760,7 +824,7 @@ std::pair<double,double> Codec::AnalyseSparse(std::span<const int32_t> buf)
   return {spcm.st.fraction_used,spcm.st.fraction_cost};
 }
 
-void Codec::PushState(std::vector<Codec::tsub_frame> &sub_frames,Codec::tsub_frame &curframe,int min_frame_length,int block_state=-1,int samples_block=0)
+void Codec::PushState(std::vector<Codec::tsub_frame> &sub_frames,Codec::tsub_frame &curframe,int min_frame_length,int block_state,int samples_block)
 {
   if (block_state==curframe.state)
     curframe.length+=samples_block;
@@ -782,6 +846,28 @@ void Codec::PushState(std::vector<Codec::tsub_frame> &sub_frames,Codec::tsub_fra
   }
 }
 
+void Codec::VerifySubFrames(const std::vector<Codec::tsub_frame> &sub_frames,int samples_read) const
+{
+  // encoder side of the invariant: the written sub-frame sequence must cover
+  // the whole read buffer exactly once - no gaps, no overlaps, no empty frames
+  int expected_start=0;
+  int64_t total=0;
+  for (const auto &frame : sub_frames) {
+    if (frame.length<=0)
+      throw SacCodecError("sub-frame segmentation produced an empty frame");
+    if (frame.start!=expected_start)
+      throw SacCodecError(
+        "sub-frame segmentation is not contiguous (gap or overlap detected)");
+    expected_start += frame.length;
+    total += frame.length;
+    if (total>samples_read)
+      throw SacCodecError("sub-frame segmentation overruns the samples read");
+  }
+  if (total!=samples_read || expected_start!=samples_read)
+    throw SacCodecError(
+      "sub-frame total length does not match the number of samples read");
+}
+
 std::vector<Codec::tsub_frame> Codec::Analyse(const std::vector <std::vector<int32_t>>&samples,int blocksamples,int min_frame_length,int samples_read)
 {
   std::vector<Codec::tsub_frame> sub_frames;
@@ -795,6 +881,8 @@ std::vector<Codec::tsub_frame> Codec::Analyse(const std::vector <std::vector<int
   {
     int samples_left = samples_read-samples_processed;
     int samples_block = std::min(blocksamples,samples_left);
+    if (samples_block<=0)
+      throw SacCodecError("internal error: empty analysis block");
     double avg_cost=0,avg_used=0;
     for (unsigned ch=0;ch<samples.size();ch++)
     {
@@ -825,7 +913,7 @@ std::vector<Codec::tsub_frame> Codec::Analyse(const std::vector <std::vector<int
     PushState(sub_frames,curframe,min_frame_length);
 
   if (samples_processed != samples_read)
-    std::cerr << "  warning: samples_processed != samples_read (" << samples_processed << "," << samples_read << ")\n";
+    throw SacCodecError("internal error: analysis did not consume all samples read");
 
   if (cfg.verbose_level>1) std::cout << "sub_frames\n";
   int64_t nlen=0;
@@ -834,13 +922,18 @@ std::vector<Codec::tsub_frame> Codec::Analyse(const std::vector <std::vector<int
     nlen+=frame.length;
   }
   if (nlen!=samples_read)
-    std::cerr << "  warning: nlen != samples_read\n";
+    throw SacCodecError("internal error: sub-frame total length mismatch");
+
+  // hard check before any block is written
+  VerifySubFrames(sub_frames,samples_read);
   return sub_frames;
 }
 
 int Codec::EncodeFile(Wav &myWav,Sac &mySac)
 {
   uint32_t max_framesize=static_cast<uint32_t>(cfg.max_framelen)*myWav.getSampleRate();
+  if (cfg.max_framelen<=0 || max_framesize==0)
+    throw SacCodecError("invalid frame length configuration");
 
   const int numchannels=myWav.getNumChannels();
 
@@ -863,6 +956,8 @@ int Codec::EncodeFile(Wav &myWav,Sac &mySac)
 
   while (samplestocode>0) {
       int samplesread=myWav.ReadSamples(csamples,max_framesize);
+      if (samplesread<=0)
+        throw SacCodecError("input WAV ended before all advertised samples were read");
 
       std::vector<Codec::tsub_frame> sub_frames;
       if (cfg.adapt_block) {
@@ -872,7 +967,10 @@ int Codec::EncodeFile(Wav &myWav,Sac &mySac)
       } else {
         sub_frames.push_back({0,0,samplesread});
       }
+      // same invariant for the non-adaptive single-frame path
+      VerifySubFrames(sub_frames,samplesread);
 
+      int64_t read_covered=0;
       for (auto &subframe:sub_frames)
       {
         if (cfg.verbose_level)
@@ -886,12 +984,21 @@ int Codec::EncodeFile(Wav &myWav,Sac &mySac)
         ltimer.start();myFrame.Predict();ltimer.stop();time_prd+=ltimer.elapsedS();
         ltimer.start();myFrame.Encode();ltimer.stop();time_enc+=ltimer.elapsedS();
         myFrame.WriteEncoded(mySac);
+        if (!mySac.file)
+          throw SacCodecError("failed writing to output .sac file");
 
+        read_covered+=subframe.length;
         samplescoded+=subframe.length;
         PrintProgress(samplescoded,myWav.getNumSamples());
         samplestocode-=subframe.length;
       }
+      // nothing of this read may be dropped or encoded twice
+      if (read_covered!=samplesread)
+        throw SacCodecError("sub-frame coverage does not match the samples read");
   }
+  // whole-file invariant: every advertised sample must have been encoded once
+  if (samplescoded!=myWav.getNumSamples() || samplestocode!=0)
+    throw SacCodecError("encoded sample count does not match the input WAV sample count");
   MD5::Finalize(&myWav.md5ctx);
   gtimer.stop();
   double time_total=gtimer.elapsedS();
@@ -913,30 +1020,61 @@ int Codec::EncodeFile(Wav &myWav,Sac &mySac)
   return 0;
 }
 
-void Codec::DecodeFile(Sac &mySac,Wav &myWav)
+int Codec::DecodeFile(Sac &mySac,Wav &myWav)
 {
   const Sac::sac_cfg &file_cfg=mySac.mcfg;
+  if (file_cfg.max_framelen==0 || file_cfg.max_framesize==0)
+    throw SacCodecError("corrupt .sac header: invalid frame length");
   myWav.InitFileBuf(file_cfg.max_framesize);
-  mySac.UnpackMetaData(myWav);
+  if (mySac.UnpackMetaData(myWav)!=0)
+    throw SacCodecError("metadata block of .sac file is corrupt");
   myWav.WriteHeader();
+  if (!myWav.file)
+    throw SacCodecError("failed writing WAV header");
 
   cfg.max_framelen=file_cfg.max_framelen;
   FrameCoder myFrame(mySac.getNumChannels(),file_cfg.max_framesize,cfg);
 
+  const int64_t totalsamples=mySac.getNumSamples();
+  if (totalsamples<0)
+    throw SacCodecError("corrupt .sac header: negative sample count");
+
   int64_t data_nbytes=0;
-  int samplestodecode=mySac.getNumSamples();
-  int samplesdecoded=0;
+  int64_t samplestodecode=totalsamples;
+  int64_t samplesdecoded=0;
   while (samplestodecode>0) {
-    myFrame.ReadEncoded(mySac);
+    // every frame/block header is validated against the remaining decode
+    // budget and the actual bytes left in the file before anything is written
+    myFrame.ReadEncoded(mySac,static_cast<uint32_t>(samplestodecode));
     myFrame.Decode();
     myFrame.Unpredict();
     data_nbytes += myWav.WriteSamples(myFrame.samples,myFrame.GetNumSamples());
+    if (!myWav.file)
+      throw SacCodecError("failed writing decoded PCM data");
 
-    samplesdecoded+=myFrame.GetNumSamples();
-    PrintProgress(samplesdecoded,myWav.getNumSamples());
-    samplestodecode-=myFrame.GetNumSamples();
+    const int64_t n=myFrame.GetNumSamples();
+    if (n<=0)
+      throw SacCodecError("corrupt frame: non-positive sample count");
+    if (n>samplestodecode)
+      throw SacCodecError("frame overruns the remaining number of samples to decode");
+    samplesdecoded+=n;
+    samplestodecode-=n;
+    PrintProgress(static_cast<int>(samplesdecoded),mySac.getNumSamples());
   }
-  // pad odd sized data chunk
+
+  // exact-coverage invariant: decoded sample count must equal the header count
+  if (samplesdecoded!=totalsamples || samplestodecode!=0)
+    throw SacCodecError("decoded sample count does not match the .sac header");
+
+  // the input must be fully consumed: trailing bytes mean a corrupt framing
+  const std::streampos endpos=mySac.file.tellg();
+  if (endpos!=mySac.getFileSize())
+    throw SacCodecError("unexpected trailing data after the last decoded frame");
+
+  // pad odd sized data chunk and finalize the header only on full success
   if (data_nbytes&1) myWav.WriteData(std::vector<uint8_t>{0},1);
   myWav.WriteHeader();
+  if (!myWav.file)
+    throw SacCodecError("failed finalizing the WAV file");
+  return 0;
 }

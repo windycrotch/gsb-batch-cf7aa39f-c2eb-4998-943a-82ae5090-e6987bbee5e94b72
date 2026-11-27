@@ -1,9 +1,26 @@
 #include <format>
 #include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <system_error>
 #include "cmdline.h"
 #include "common/utils.h"
 #include "common/timer.h"
 #include "file/sac.h"
+
+namespace {
+// A failed run must never leave an output that looks complete. The file is
+// closed by the caller before this runs.
+void RemoveIncompleteOutput(const std::string &path)
+{
+  std::error_code ec;
+  if (std::filesystem::remove(path,ec))
+    std::cerr << "removed incomplete output file: " << path << '\n';
+  else if (ec)
+    std::cerr << "could not remove incomplete output file '" << path
+              << "': " << ec.message() << '\n';
+}
+} // namespace
 
 
 CmdLine::CmdLine()
@@ -264,7 +281,19 @@ int CmdLine::Process()
 
            Timer time;
            time.start();
-           myCodec.EncodeFile(myWav,mySac);
+           int rc=1;
+           try {
+             rc=myCodec.EncodeFile(myWav,mySac);
+             if (mySac.file) mySac.file.flush();
+             if (!mySac.file)
+               throw SacCodecError("output .sac stream is in a failure state");
+           } catch (const std::exception &ex) {
+             std::cerr << "\nencode failed: " << ex.what() << '\n';
+             mySac.Close();
+             myWav.Close();
+             RemoveIncompleteOutput(soutputfile);
+             return 1;
+           }
            time.stop();
 
            uint64_t infilesize=myWav.getFileSize();
@@ -282,10 +311,23 @@ int CmdLine::Process()
            std::cout << std::format("{:.1f}",r) << "% (" << std::format("{:.3f}",bps) <<" bps)";
            std::cout << "  " << std::format("{:.3f}x",xrate) << '\n';
            mySac.Close();
-         } else std::cout << "could not create\n";
-      } else std::cout << "warning: input is not a valid .wav file\n";
+           if (rc!=0) {
+             RemoveIncompleteOutput(soutputfile);
+             return 1;
+           }
+         } else {
+           std::cout << "could not create\n";
+           return 1;
+         }
+      } else {
+        std::cout << "warning: input is not a valid .wav file\n";
+        return 1;
+      }
       myWav.Close();
-    } else std::cout << "could not open\n";
+    } else {
+      std::cout << "could not open\n";
+      return 1;
+    }
   } else if (mode==LIST || mode==LISTFULL || mode==DECODE) {
     Sac mySac;
     std::cout << "Open: '" << sinputfile << "': ";
@@ -310,8 +352,13 @@ int CmdLine::Process()
 
 
         if (mode==LISTFULL) {
-          Codec myCodec;
-          myCodec.ScanFrames(mySac);
+          try {
+            Codec myCodec;
+            myCodec.ScanFrames(mySac);
+          } catch (const std::exception &ex) {
+            std::cerr << "\nlist failed: " << ex.what() << '\n';
+            return 1;
+          }
         } else if (mode==DECODE) {
 
           Wav myWav(mySac);
@@ -322,10 +369,33 @@ int CmdLine::Process()
             Timer time;
             time.start();
 
+            bool failed=false;
+            std::string failreason;
             Codec myCodec(cfg);
-            myCodec.DecodeFile(mySac,myWav);
-            MD5::Finalize(&myWav.md5ctx);
+            try {
+              myCodec.DecodeFile(mySac,myWav);
+              if (!myWav.file)
+                throw SacCodecError("output WAV stream is in a failure state");
+              MD5::Finalize(&myWav.md5ctx);
+
+              // the digest stored in the .sac header must match the PCM that
+              // was actually written; otherwise the output is not trustworthy
+              if (std::memcmp(myWav.md5ctx.digest, md5digest, 16)!=0) {
+                throw SacCodecError(
+                  "decoded PCM MD5 does not match the digest stored in the .sac header");
+              }
+            } catch (const std::exception &ex) {
+              failed=true;
+              failreason=ex.what();
+            }
             time.stop();
+
+            if (failed) {
+              std::cerr << "\ndecode failed: " << failreason << '\n';
+              myWav.Close();
+              RemoveIncompleteOutput(soutputfile);
+              return 1;
+            }
 
             double xrate=0.0;
             if (time.elapsedS() > 0.0)
@@ -333,19 +403,25 @@ int CmdLine::Process()
             std::cout << "\n  Speed " << std::format("{:.3f}x",xrate) << '\n';
 
             std::cout << "  Audio MD5: ";
-            bool md5diff=std::memcmp(myWav.md5ctx.digest, md5digest, 16);
-            if (!md5diff) std::cout << "ok\n";
-            else {
-              std::cout << "Error (";
-              for (auto x : myWav.md5ctx.digest) std::cout << std::hex << (int)x;
-              std::cout << std::dec << ")\n";
-            }
+            std::cout << "ok\n";
             myWav.Close();
-          } else std::cout << "could not create\n";
+          } else {
+            std::cout << "could not create\n";
+            return 1;
+          }
         }
-      } else std::cout << "warning: input is not a valid .sac file\n";
+      } else {
+        std::cout << "warning: input is not a valid .sac file\n";
+        return 1;
+      }
+    } else {
+      std::cout << "could not open\n";
+      return 1;
     }
-  } else std::cout << "could not open\n";
+  } else {
+    std::cout << "could not open\n";
+    return 1;
+  }
 
   myTimer.stop();
   std::cout << "\n  Time:    [" << miscUtils::getTimeStrFromSeconds(round(myTimer.elapsedS())) << "]" << std::endl;

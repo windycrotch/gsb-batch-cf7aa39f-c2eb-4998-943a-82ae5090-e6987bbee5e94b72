@@ -1,6 +1,9 @@
 #ifndef CODEC_H
 #define CODEC_H
 
+#include <stdexcept>
+#include <string>
+
 #include "../file/wav.h"
 #include "../file/sac.h"
 #include "cost.h"
@@ -8,6 +11,15 @@
 #include "../opt/dds.h"
 #include "../opt/de.h"
 #include "../opt/cma.h"
+
+// Thrown on any violation of the codec invariants (truncated/tampered input,
+// sub-frame coverage mismatch, header/payload inconsistency ...).
+// Callers must treat this as a hard failure and must not keep partial output.
+class SacCodecError : public std::runtime_error
+{
+  public:
+    explicit SacCodecError(const std::string &msg):std::runtime_error(msg){}
+};
 
 class FrameCoder {
   public:
@@ -50,7 +62,9 @@ class FrameCoder {
     void Encode();
     void Decode();
     void WriteEncoded(AudioFile &fout);
-    void ReadEncoded(AudioFile &fin);
+    // remaining_samples: number of samples the decode loop still has to consume.
+    // Every frame header is checked against it; a mismatch throws SacCodecError.
+    void ReadEncoded(AudioFile &fin,uint32_t remaining_samples);
     std::vector <std::vector<int32_t>>samples,error,s2u_error,s2u_error_map,pred;
     std::vector <BufIO> encoded,enc_temp1,enc_temp2;
     std::vector <SacProfile::FrameStats> framestats;
@@ -58,6 +72,12 @@ class FrameCoder {
     static int WriteBlockHeader(std::fstream &file, const std::vector<SacProfile::FrameStats> &framestats, int ch);
     static int ReadBlockHeader(std::fstream &file, std::vector<SacProfile::FrameStats> &framestats, int ch);
   private:
+    // hard-limit for decoded value ranges: 24-bit PCM spans at most 2^24,
+    // anything larger can only come from a corrupt header and would trigger
+    // gigantic allocations in the sparse-pcm map
+    static constexpr int64_t MAX_VALUE_RANGE = 1LL<<26;
+    void CheckBlockHeader(int ch,uint32_t remaining_samples,
+                          std::streamoff file_left,uint32_t frame_numsamples) const;
     void CnvError_S2U(const tch_samples &error,int numsamples);
     void SetParam(Predictor::tparam &param,const SacProfile &profile,bool optimize=false);
     void PrintProfile(SacProfile &profile);
@@ -93,12 +113,18 @@ class Codec {
     Codec(){};
     Codec(FrameCoder::tsac_cfg &sac_cfg):cfg(sac_cfg) {};
     int EncodeFile(Wav &myWav,Sac &mySac);
-    //void EncodeFile(Wav &myWav,Sac &mySac,int profile,int optimize,int sparse_pcm);
-    void DecodeFile(Sac &mySac,Wav &myWav);
+    // throws SacCodecError on any invariant violation; the caller is
+    // responsible for removing the partial output on failure
+    int DecodeFile(Sac &mySac,Wav &myWav);
     void ScanFrames(Sac &mySac);
   private:
     std::vector<Codec::tsub_frame> Analyse(const std::vector <std::vector<int32_t>>&samples,int blocksamples,int min_frame_length,int samples_read);
-    void PushState(std::vector<Codec::tsub_frame> &sub_frames,Codec::tsub_frame &curframe,int min_frame_length,int block_state,int samples_block);
+    // encoder side invariant: the sub-frame sequence must cover [0,samples_read)
+    // exactly - contiguous, non-overlapping and with a total length equal to
+    // the number of samples read in this read(). Throws before any block is
+    // written when the invariant does not hold.
+    void VerifySubFrames(const std::vector<Codec::tsub_frame> &sub_frames,int samples_read) const;
+    void PushState(std::vector<Codec::tsub_frame> &sub_frames,Codec::tsub_frame &curframe,int min_frame_length,int block_state=-1,int samples_block=0);
     std::pair<double,double> AnalyseSparse(std::span<const int32_t> buf);
     void PrintProgress(int samplesprocessed,int totalsamples);
     FrameCoder::tsac_cfg cfg;
