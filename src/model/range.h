@@ -1,0 +1,55 @@
+#ifndef RANGE_H
+#define RANGE_H
+
+#include <functional>
+#include "../common/bufio.h"
+
+class RangeCoderBase {
+  public:
+    explicit RangeCoderBase(BufIO &buf,int dec=0):buf(buf),decode(dec){};
+    void SetDecode(){decode=1;};
+    void SetEncode(){decode=0;};
+  protected:
+    BufIO &buf;
+    int decode;
+};
+
+// Carryless RangeCoder
+// derived from Dimitry Subbotin (public domain)
+class RangeCoder : public RangeCoderBase
+{
+  enum : uint32_t {NUM=4,TOP=0x01000000U,BOT=0x00010000U};
+  public:
+    using RangeCoderBase::RangeCoderBase;
+    void Init();
+    void Stop();
+    void EncodeSymbol(uint32_t low,uint32_t freq,uint32_t tot);
+    void DecodeSymbol(uint32_t low,uint32_t freq);
+    void EncodeBitOne(uint32_t p1,int bit);
+    int  DecodeBitOne(uint32_t p1);
+    uint32_t DecProb(uint32_t totfreq);
+  protected:
+    uint32_t low,range,code;
+};
+
+
+// Binary RangeCoder with Carry and 64-bit low
+// derived from rc_v3 by Eugene Shelwien
+class RangeCoderSH : public RangeCoderBase {
+  enum : uint32_t { NUM=4,TOP=0x01000000U,Thres=0xFF000000U};
+  public:
+    using RangeCoderBase::RangeCoderBase;
+    void Init();
+    void Stop();
+    void EncodeBitOne(uint32_t p1,int bit);
+    int  DecodeBitOne(uint32_t p1);
+
+    std::function<void(uint32_t,int)> encode_p1 = [this](uint32_t p1,int bit) {return EncodeBitOne(p1,bit);}; // stupid C++
+    std::function<int(uint32_t)> decode_p1 = [this](uint32_t p1) {return DecodeBitOne(p1);};
+  protected:
+    void ShiftLow();
+    uint32_t range,code,FFNum,Cache;
+    uint64_t lowc;
+};
+
+#endif // RANGE_H
