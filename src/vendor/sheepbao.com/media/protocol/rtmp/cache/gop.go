@@ -11,104 +11,88 @@ var (
 	ErrGopTooBig     = errors.New("gop to big")
 )
 
+// array is a fixed-capacity slice of packets.
 type array struct {
-	index   int
 	packets []av.Packet
 }
 
 func newArray() *array {
-	ret := &array{
-		index:   0,
+	return &array{
 		packets: make([]av.Packet, 0, maxGOPCap),
 	}
-	return ret
 }
 
 func (self *array) reset() {
-	self.index = 0
 	self.packets = self.packets[:0]
 }
 
 func (self *array) write(packet av.Packet) error {
-	if self.index >= maxGOPCap {
+	if len(self.packets) >= maxGOPCap {
 		return ErrGopTooBig
 	}
 	self.packets = append(self.packets, packet)
-	self.index++
 	return nil
 }
 
 func (self *array) send(w av.WriteCloser) error {
-	var err error
-	for i := 0; i < self.index; i++ {
-		packet := self.packets[i]
-		if err = w.Write(packet); err != nil {
+	for _, packet := range self.packets {
+		if err := w.Write(packet); err != nil {
 			return err
 		}
 	}
-	return err
-}
-
-type GopCache struct {
-	start     bool
-	num       int
-	count     int
-	nextindex int
-	gops      []*array
-}
-
-func NewGopCache(num int) *GopCache {
-	return &GopCache{
-		count: num,
-		gops:  make([]*array, num),
-	}
-}
-
-func (self *GopCache) writeToArray(chunk av.Packet, startNew bool) error {
-	var ginc *array
-	if startNew {
-		ginc = self.gops[self.nextindex]
-		if ginc == nil {
-			ginc = newArray()
-			self.num++
-			self.gops[self.nextindex] = ginc
-		} else {
-			ginc.reset()
-		}
-		self.nextindex = (self.nextindex + 1) % self.count
-	} else {
-		ginc = self.gops[(self.nextindex+1)%self.count]
-	}
-	ginc.write(chunk)
-
 	return nil
 }
 
-func (self *GopCache) Write(p av.Packet) {
-	var ok bool
-	if p.IsVideo {
-		vh := p.Header.(av.VideoPacketHeader)
-		if vh.IsKeyFrame() && !vh.IsSeq() {
-			ok = true
-		}
+// GopCache holds the last `count` groups of pictures, each starting at a
+// decodable key frame. A viewer can be started from the oldest cached GOP so
+// that it receives the configuration and key frame it needs without waiting
+// for the next one.
+type GopCache struct {
+	count int
+	start bool
+	gops  []*array // oldest first, at most count entries
+}
+
+func NewGopCache(num int) *GopCache {
+	if num < 1 {
+		num = 1
 	}
-	if ok || self.start {
-		self.start = true
-		self.writeToArray(p, ok)
+	return &GopCache{
+		count: num,
+		gops:  make([]*array, 0, num),
 	}
 }
 
-func (self *GopCache) sendTo(w av.WriteCloser) error {
-	var err error
-	pos := (self.nextindex + 1) % self.count
-	for i := 0; i < self.num; i++ {
-		index := (pos - self.num + 1) + i
-		if index < 0 {
-			index += self.count
+// Write stores p. Inter frames that arrive before the first key frame are
+// dropped: they are not decodable on their own.
+func (self *GopCache) Write(p av.Packet) {
+	if p.IsVideo && p.Header != nil {
+		vh, ok := p.Header.(av.VideoPacketHeader)
+		if ok && vh.IsKeyFrame() && !vh.IsSeq() {
+			self.startNew()
 		}
-		g := self.gops[index]
-		err = g.send(w)
-		if err != nil {
+	}
+	if !self.start || len(self.gops) == 0 {
+		return
+	}
+	self.gops[len(self.gops)-1].write(p)
+}
+
+func (self *GopCache) startNew() {
+	self.start = true
+	g := newArray()
+	if len(self.gops) >= self.count {
+		// Drop the oldest GOP, then reuse its slot.
+		copy(self.gops, self.gops[1:])
+		self.gops[len(self.gops)-1] = g
+		return
+	}
+	self.gops = append(self.gops, g)
+}
+
+func (self *GopCache) sendTo(w av.WriteCloser) error {
+	for _, g := range self.gops {
+		if err := g.send(w); err != nil {
 			return err
 		}
 	}

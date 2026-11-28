@@ -2,18 +2,18 @@ package rtmp
 
 import (
 	"net"
+	"sync"
 	"time"
 
 	"sheepbao.com/media/av"
 	"sheepbao.com/media/container/flv"
 	"sheepbao.com/media/protocol/rtmp/core"
+	"sheepbao.com/media/utils/pktqueue"
 	"sheepbao.com/media/utils/uid"
 
 	"net/url"
 
 	"strings"
-
-	"errors"
 
 	"flag"
 
@@ -143,11 +143,15 @@ type StreamReadWriteCloser interface {
 }
 
 type VirWriter struct {
-	Uid    string
-	closed bool
+	Uid string
 	av.RWBaser
 	conn        StreamReadWriteCloser
-	packetQueue chan av.Packet
+	packetQueue *pktqueue.Queue
+
+	mu        sync.Mutex
+	closed    bool
+	minGen    uint64
+	closeOnce sync.Once
 }
 
 func NewVirWriter(conn StreamReadWriteCloser) *VirWriter {
@@ -155,15 +159,10 @@ func NewVirWriter(conn StreamReadWriteCloser) *VirWriter {
 		Uid:         uid.NEWID(),
 		conn:        conn,
 		RWBaser:     av.NewRWBaser(time.Second * time.Duration(*writeTimeout)),
-		packetQueue: make(chan av.Packet, maxQueueNum),
+		packetQueue: pktqueue.New(maxQueueNum),
 	}
 	go ret.Check()
-	go func() {
-		err := ret.SendPacket()
-		if err != nil {
-			glog.Errorln("send packet error: ", err)
-		}
-	}()
+	go ret.sendLoop()
 	return ret
 }
 
@@ -177,85 +176,71 @@ func (self *VirWriter) Check() {
 	}
 }
 
-func (self *VirWriter) DropPacket(pktQue chan av.Packet, info av.Info) {
-	glog.Errorf("[%v] packet queue max!!!", info)
-	for i := 0; i < maxQueueNum-84; i++ {
-		tmpPkt, ok := <-pktQue
-		if ok {
-			// try to don't drop audio
-			if tmpPkt.IsAudio {
-				if len(pktQue) > maxQueueNum-2 {
-					glog.Infoln("drop audio pkt")
-					<-pktQue
-				} else {
-					pktQue <- tmpPkt
-				}
-			}
-
-			if tmpPkt.IsVideo {
-				videoPkt, ok := tmpPkt.Header.(av.VideoPacketHeader)
-				// dont't drop sps config and dont't drop key frame
-				if ok && (videoPkt.IsSeq() || videoPkt.IsKeyFrame()) {
-					pktQue <- tmpPkt
-				}
-				if len(pktQue) > maxQueueNum-10 {
-					glog.Infoln("drop video pkt")
-					<-pktQue
-				}
-			}
-		}
-	}
-	glog.Infoln("packet queue len: ", len(pktQue))
-}
-
-//
+// Write enqueues p without blocking. When the viewer cannot keep up the queue
+// sheds the oldest expendable packets but always keeps metadata, the sequence
+// headers and a key frame so the viewer can still start decoding.
 func (self *VirWriter) Write(p av.Packet) error {
-	if !self.closed {
-		if len(self.packetQueue) >= maxQueueNum-24 {
-			self.DropPacket(self.packetQueue, self.Info())
-		} else {
-			self.packetQueue <- p
+	return self.packetQueue.Push(p)
+}
+
+// ResetQueue discards packets buffered for the previous publisher and makes
+// sure none of its residual packets can be sent afterwards.
+func (self *VirWriter) ResetQueue(generation uint64) {
+	self.packetQueue.Reset()
+	if generation == 0 {
+		return
+	}
+	self.mu.Lock()
+	if generation > self.minGen {
+		self.minGen = generation
+	}
+	self.mu.Unlock()
+	self.packetQueue.DropPacketsBeforeGeneration(generation)
+}
+
+func (self *VirWriter) sendLoop() {
+	for {
+		p, err := self.packetQueue.Pop()
+		if err != nil {
+			return
 		}
-		return nil
-	} else {
-		return errors.New("closed")
+		if err := self.sendPacket(p); err != nil {
+			glog.Errorf("[%v] send packet error: %v", self.Info(), err)
+			self.Close(err)
+			return
+		}
 	}
 }
 
-func (self *VirWriter) SendPacket() error {
-	var cs core.ChunkStream
-	for {
-		p, ok := <-self.packetQueue
-		if ok {
-			cs.Data = p.Data
-			cs.Length = uint32(len(p.Data))
-			cs.StreamID = 1
-			cs.Timestamp = p.TimeStamp
-			cs.Timestamp += self.BaseTimeStamp()
-
-			if p.IsVideo {
-				cs.TypeID = av.TAG_VIDEO
-			} else {
-				if p.IsMetadata {
-					cs.TypeID = av.TAG_SCRIPTDATAAMF0
-				} else {
-					cs.TypeID = av.TAG_AUDIO
-				}
-			}
-
-			self.SetPreTime()
-			self.RecTimeStamp(cs.Timestamp, cs.TypeID)
-			err := self.conn.Write(cs)
-			if err != nil {
-				self.closed = true
-				return err
-			}
-		} else {
-			return errors.New("closed")
-		}
-
+func (self *VirWriter) sendPacket(p av.Packet) error {
+	self.mu.Lock()
+	minGen := self.minGen
+	self.mu.Unlock()
+	if p.Generation != 0 && p.Generation < minGen {
+		// Packet of a publisher this viewer has already been migrated away
+		// from: never let it mix into the new stream.
+		return nil
 	}
-	return nil
+
+	cs := core.ChunkStream{
+		Data:     p.Data,
+		Length:   uint32(len(p.Data)),
+		StreamID: 1,
+	}
+	cs.Timestamp = p.TimeStamp
+	cs.Timestamp += self.BaseTimeStamp()
+
+	if p.IsVideo {
+		cs.TypeID = av.TAG_VIDEO
+	} else if p.IsMetadata {
+		cs.TypeID = av.TAG_SCRIPTDATAAMF0
+	} else {
+		cs.TypeID = av.TAG_AUDIO
+	}
+
+	self.SetPreTime()
+	self.RecTimeStamp(cs.Timestamp, cs.TypeID)
+	return self.conn.Write(cs)
 }
 
 func (self *VirWriter) Info() (ret av.Info) {
@@ -271,27 +256,44 @@ func (self *VirWriter) Info() (ret av.Info) {
 	return
 }
 
+// Close is idempotent and safe to call concurrently from the reader, the
+// liveness checker, the sending loop and stream teardown.
 func (self *VirWriter) Close(err error) {
-	glog.Infoln("player ", self.Info(), "closed: "+err.Error())
-	if !self.closed {
-		close(self.packetQueue)
+	if err == nil {
+		err = ErrStreamClosed
 	}
-	self.closed = true
-	self.conn.Close(err)
+	self.closeOnce.Do(func() {
+		self.mu.Lock()
+		self.closed = true
+		self.mu.Unlock()
+
+		glog.Infoln("player ", self.Info(), "closed: "+err.Error())
+		self.packetQueue.Close()
+		self.conn.Close(err)
+	})
+}
+
+func (self *VirWriter) isClosed() bool {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	return self.closed
 }
 
 type VirReader struct {
 	Uid string
 	av.RWBaser
-	demuxer *flv.Demuxer
-	conn    StreamReadWriteCloser
+	demuxer   *flv.Demuxer
+	conn      StreamReadWriteCloser
+	closeOnce sync.Once
 }
 
 func NewVirReader(conn StreamReadWriteCloser) *VirReader {
+	// A publisher is watched with the read timeout, not the write timeout: it
+	// is the read side that must keep producing data.
 	return &VirReader{
 		Uid:     uid.NEWID(),
 		conn:    conn,
-		RWBaser: av.NewRWBaser(time.Second * time.Duration(*writeTimeout)),
+		RWBaser: av.NewRWBaser(time.Second * time.Duration(*readTimeout)),
 		demuxer: flv.NewDemuxer(),
 	}
 }
@@ -341,6 +343,11 @@ func (self *VirReader) Info() (ret av.Info) {
 }
 
 func (self *VirReader) Close(err error) {
-	glog.Infoln("publisher ", self.Info(), "closed: "+err.Error())
-	self.conn.Close(err)
+	if err == nil {
+		err = ErrStreamClosed
+	}
+	self.closeOnce.Do(func() {
+		glog.Infoln("publisher ", self.Info(), "closed: "+err.Error())
+		self.conn.Close(err)
+	})
 }

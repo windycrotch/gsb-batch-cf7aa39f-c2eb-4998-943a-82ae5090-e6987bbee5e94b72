@@ -20,23 +20,29 @@ func NewRWBaser(duration time.Duration) RWBaser {
 }
 
 func (self *RWBaser) BaseTimeStamp() uint32 {
+	self.lock.Lock()
+	defer self.lock.Unlock()
 	return self.BaseTimestamp
 }
 
 func (self *RWBaser) CalcBaseTimestamp() {
+	self.lock.Lock()
 	if self.LastAudioTimestamp > self.LastVideoTimestamp {
 		self.BaseTimestamp = self.LastAudioTimestamp
 	} else {
 		self.BaseTimestamp = self.LastVideoTimestamp
 	}
+	self.lock.Unlock()
 }
 
 func (self *RWBaser) RecTimeStamp(timestamp, typeID uint32) {
+	self.lock.Lock()
 	if typeID == TAG_VIDEO {
 		self.LastVideoTimestamp = timestamp
 	} else if typeID == TAG_AUDIO {
 		self.LastAudioTimestamp = timestamp
 	}
+	self.lock.Unlock()
 }
 
 func (self *RWBaser) SetPreTime() {

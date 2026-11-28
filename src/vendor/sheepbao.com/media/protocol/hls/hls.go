@@ -9,6 +9,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"sheepbao.com/glog"
@@ -17,6 +18,7 @@ import (
 	"sheepbao.com/media/container/ts"
 	"sheepbao.com/media/parser"
 	"sheepbao.com/media/utils/cmap"
+	"sheepbao.com/media/utils/pktqueue"
 	"sheepbao.com/media/utils/uid"
 )
 
@@ -29,6 +31,7 @@ var (
 	ErrInvalidReq          = errors.New("invalid req url path")
 	ErrNoSupportVideoCodec = errors.New("no support video codec")
 	ErrNoSupportAudioCodec = errors.New("no support audio codec")
+	ErrSourceIdle          = errors.New("hls source idle")
 )
 
 var crossdomainxml = []byte(`<?xml version="1.0" ?>
@@ -40,6 +43,7 @@ var crossdomainxml = []byte(`<?xml version="1.0" ?>
 type Server struct {
 	l     net.Listener
 	conns cmap.ConcurrentMap
+	mu    sync.Mutex
 }
 
 func NewServer() *Server {
@@ -61,18 +65,21 @@ func (self *Server) Serve(l net.Listener) error {
 }
 
 func (self *Server) GetWriter(info av.Info) av.WriteCloser {
-	var s *Source
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
 	v, ok := self.conns.Get(info.Key)
-	if !ok {
-		info.UID = uid.NEWID()
-		info.Inter = false
-		info.Type = "hls"
-		glog.Infoln("new hls source: ", info)
-		s = NewSource(info)
-		self.conns.Set(info.Key, s)
-	} else {
-		s = v.(*Source)
+	if ok {
+		if s, ok := v.(*Source); ok && s != nil && !s.IsClosed() {
+			return s
+		}
 	}
+	info.UID = uid.NEWID()
+	info.Inter = false
+	info.Type = "hls"
+	glog.Infoln("new hls source: ", info)
+	s := NewSource(info)
+	self.conns.Set(info.Key, s)
 	return s
 }
 
@@ -87,13 +94,20 @@ func (self *Server) getConn(key string) *Source {
 func (self *Server) checkStop() {
 	for {
 		<-time.After(5 * time.Second)
+		self.mu.Lock()
 		for item := range self.conns.IterBuffered() {
-			v := item.Val.(*Source)
-			if !v.Alive() {
+			v, ok := item.Val.(*Source)
+			if !ok || v == nil {
+				self.conns.Remove(item.Key)
+				continue
+			}
+			if !v.Alive() || v.IsClosed() {
 				glog.Infoln("check stop and remove: ", v.Info())
 				self.conns.Remove(item.Key)
+				v.Close(ErrSourceIdle)
 			}
 		}
+		self.mu.Unlock()
 	}
 }
 
@@ -196,8 +210,13 @@ type Source struct {
 	cache       *audioCache
 	tsCache     *TSCacheItem
 	tsparser    *parser.CodecParser
-	closed      bool
-	packetQueue chan av.Packet
+	packetQueue *pktqueue.Queue
+
+	mu        sync.Mutex
+	closed    bool
+	needReset bool
+	minGen    uint64
+	closeOnce sync.Once
 }
 
 func NewSource(info av.Info) *Source {
@@ -212,13 +231,12 @@ func NewSource(info av.Info) *Source {
 		tsCache:     NewTSCacheItem(info.Key),
 		tsparser:    parser.NewCodecParser(),
 		bwriter:     bytes.NewBuffer(make([]byte, 100*1024)),
-		packetQueue: make(chan av.Packet, maxQueueNum),
+		packetQueue: pktqueue.New(maxQueueNum),
 	}
 	go func() {
-		err := s.SendPacket()
-		if err != nil {
+		if err := s.SendPacket(); err != nil {
 			glog.Errorln("send packet error: ", err)
-			s.closed = true
+			s.Close(err)
 		}
 	}()
 	return s
@@ -228,46 +246,53 @@ func (self *Source) GetCacheInc() *TSCacheItem {
 	return self.tsCache
 }
 
-func (self *Source) DropPacket(pktQue chan av.Packet, info av.Info) {
-	glog.Errorf("[%v] packet queue max!!!", info)
-	for i := 0; i < maxQueueNum-84; i++ {
-		tmpPkt, ok := <-pktQue
-		// try to don't drop audio
-		if ok && tmpPkt.IsAudio {
-			if len(pktQue) > maxQueueNum-2 {
-				<-pktQue
-			} else {
-				pktQue <- tmpPkt
-			}
-		}
-
-		if ok && tmpPkt.IsVideo {
-			videoPkt, ok := tmpPkt.Header.(av.VideoPacketHeader)
-			// dont't drop sps config and dont't drop key frame
-			if ok && (videoPkt.IsSeq() || videoPkt.IsKeyFrame()) {
-				pktQue <- tmpPkt
-			}
-			if len(pktQue) > maxQueueNum-10 {
-				<-pktQue
-			}
-		}
-
-	}
-	glog.Infoln("packet queue len: ", len(pktQue))
-}
-
+// Write enqueues p without blocking. When the segmenter falls behind the queue
+// sheds the oldest expendable packets but always keeps the sequence headers and
+// a key frame, so the next segment can still start on a decodable boundary.
 func (self *Source) Write(p av.Packet) error {
 	self.SetPreTime()
-	if !self.closed {
-		if len(self.packetQueue) >= maxQueueNum-24 {
-			self.DropPacket(self.packetQueue, self.info)
-		} else {
-			self.packetQueue <- p
+	return self.packetQueue.Push(p)
+}
+
+// ResetQueue discards packets buffered for the previous publisher and asks the
+// segmenter to discard state derived from it. The reset itself is applied by
+// the sending loop before it handles the first packet of the new publisher, so
+// no segmenter state is mutated concurrently with segmenting.
+func (self *Source) ResetQueue(generation uint64) {
+	self.packetQueue.Reset()
+	if generation != 0 {
+		self.mu.Lock()
+		if generation > self.minGen {
+			self.minGen = generation
 		}
-	} else {
-		return errors.New("closed")
+		self.mu.Unlock()
+		self.packetQueue.DropPacketsBeforeGeneration(generation)
 	}
-	return nil
+	self.mu.Lock()
+	self.needReset = true
+	self.mu.Unlock()
+}
+
+func (self *Source) applyPendingReset() bool {
+	self.mu.Lock()
+	need := self.needReset
+	self.needReset = false
+	self.mu.Unlock()
+	if !need {
+		return false
+	}
+	self.bwriter = bytes.NewBuffer(make([]byte, 100*1024))
+	self.btswriter = nil
+	self.seq = 0
+	self.pts = 0
+	self.dts = 0
+	self.stat = newStatus()
+	self.align = &align{}
+	self.cache = newAudioCache()
+	self.demuxer = flv.NewDemuxer()
+	self.muxer = ts.NewMuxer()
+	self.tsparser = parser.NewCodecParser()
+	return true
 }
 
 func (self *Source) SendPacket() error {
@@ -279,40 +304,44 @@ func (self *Source) SendPacket() error {
 	}()
 	glog.Infof("[%v] hls sender start", self.info)
 	for {
-		if self.closed {
-			return errors.New("closed")
+		p, err := self.packetQueue.Pop()
+		if err != nil {
+			return nil
+		}
+		// A publisher switch is applied before any of the new publisher's
+		// packets are segmented.
+		self.applyPendingReset()
+		if p.IsMetadata {
+			continue
+		}
+		self.mu.Lock()
+		minGen := self.minGen
+		self.mu.Unlock()
+		if p.Generation != 0 && p.Generation < minGen {
+			// Residual packet of a publisher that was replaced.
+			continue
 		}
 
-		p, ok := <-self.packetQueue
-		if ok {
-			if p.IsMetadata {
-				continue
-			}
-
-			err := self.demuxer.Demux(&p)
-			if err == flv.ErrAvcEndSEQ {
-				glog.Errorln(err)
-				continue
-			} else {
-				if err != nil {
-					glog.Errorln(err)
-					return err
-				}
-			}
-			compositionTime, isSeq, err := self.parse(&p)
-			if err != nil {
-				glog.Errorln(err)
-			}
-			if err != nil || isSeq {
-				continue
-			}
-			if self.btswriter != nil {
-				self.stat.update(p.IsVideo, p.TimeStamp)
-				self.calcPtsDts(p.IsVideo, p.TimeStamp, uint32(compositionTime))
-				self.tsMux(&p)
-			}
-		} else {
-			return errors.New("closed")
+		err = self.demuxer.Demux(&p)
+		if err == flv.ErrAvcEndSEQ {
+			glog.Errorln(err)
+			continue
+		} else if err != nil {
+			// One malformed packet must not stall segmenting for good.
+			glog.Errorln(err)
+			continue
+		}
+		compositionTime, isSeq, err := self.parse(&p)
+		if err != nil {
+			glog.Errorln(err)
+		}
+		if err != nil || isSeq {
+			continue
+		}
+		if self.btswriter != nil {
+			self.stat.update(p.IsVideo, p.TimeStamp)
+			self.calcPtsDts(p.IsVideo, p.TimeStamp, uint32(compositionTime))
+			self.tsMux(&p)
 		}
 	}
 }
@@ -322,20 +351,22 @@ func (self *Source) Info() (ret av.Info) {
 	return
 }
 
-func (self *Source) cleanup() {
-	close(self.packetQueue)
-	self.bwriter = nil
-	self.btswriter = nil
-	self.cache = nil
-	self.tsCache = nil
+// Close is idempotent and safe to call concurrently.
+func (self *Source) Close(err error) {
+	self.closeOnce.Do(func() {
+		glog.Infoln("hls source closed: ", self.Info())
+		self.mu.Lock()
+		self.closed = true
+		self.mu.Unlock()
+		self.packetQueue.Close()
+	})
 }
 
-func (self *Source) Close(err error) {
-	glog.Infoln("hls source closed: ", self.Info())
-	if !self.closed {
-		self.cleanup()
-	}
-	self.closed = true
+// IsClosed reports whether the source has been closed.
+func (self *Source) IsClosed() bool {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	return self.closed
 }
 
 func (self *Source) cut() {

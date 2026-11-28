@@ -64,6 +64,11 @@ type Packet struct {
 	TimeStamp  uint32 // dts
 	Header     PacketHeader
 	Data       []byte
+	// Generation identifies the publisher that produced the packet. It is set
+	// by the stream fan-out so a viewer that has been migrated to a new
+	// publisher can drop packets of the previous one that were already in
+	// flight. Zero means "not tagged".
+	Generation uint64
 }
 
 type PacketHeader interface {
@@ -150,4 +155,48 @@ type WriteCloser interface {
 	Alive
 	CalcTime
 	Write(Packet) error
+}
+
+// IsVideoSeqPacket reports whether p carries the video codec sequence header
+// (e.g. the H.264 SPS/PPS record). A decoder cannot start without it.
+func IsVideoSeqPacket(p Packet) bool {
+	if !p.IsVideo || p.Header == nil {
+		return false
+	}
+	vh, ok := p.Header.(VideoPacketHeader)
+	return ok && vh.IsSeq()
+}
+
+// IsAudioSeqPacket reports whether p carries the audio codec sequence header
+// (e.g. the AAC AudioSpecificConfig). A decoder cannot start without it.
+func IsAudioSeqPacket(p Packet) bool {
+	if !p.IsAudio || p.IsMetadata || p.Header == nil {
+		return false
+	}
+	ah, ok := p.Header.(AudioPacketHeader)
+	return ok && ah.SoundFormat() == SOUND_AAC && ah.AACPacketType() == AAC_SEQHDR
+}
+
+// IsKeyFramePacket reports whether p is a decodable video key frame. Sequence
+// headers do not count: they are handled by IsVideoSeqPacket.
+func IsKeyFramePacket(p Packet) bool {
+	if !p.IsVideo || p.Header == nil {
+		return false
+	}
+	vh, ok := p.Header.(VideoPacketHeader)
+	return ok && vh.IsKeyFrame() && !vh.IsSeq()
+}
+
+// IsMetadataPacket reports whether p is an onMetaData / @setDataFrame tag.
+func IsMetadataPacket(p Packet) bool {
+	return p.IsMetadata
+}
+
+// IsEssentialPacket reports whether p is required for a viewer to begin
+// decoding: metadata, codec sequence headers or a key frame.
+func IsEssentialPacket(p Packet) bool {
+	return IsMetadataPacket(p) ||
+		IsVideoSeqPacket(p) ||
+		IsAudioSeqPacket(p) ||
+		IsKeyFramePacket(p)
 }

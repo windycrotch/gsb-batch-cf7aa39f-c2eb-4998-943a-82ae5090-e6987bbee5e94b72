@@ -5,15 +5,15 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
-
-	"errors"
 
 	"sheepbao.com/glog"
 	"sheepbao.com/media/av"
 	"sheepbao.com/media/protocol/amf"
 	"sheepbao.com/media/protocol/rtmp"
 	"sheepbao.com/media/utils/pio"
+	"sheepbao.com/media/utils/pktqueue"
 	"sheepbao.com/media/utils/uid"
 )
 
@@ -56,22 +56,26 @@ func (s *Server) getStream(w http.ResponseWriter, r *http.Request) {
 	}
 	msgs := new(streams)
 	for item := range rtmpStream.GetStreams().IterBuffered() {
-		if s, ok := item.Val.(*rtmp.Stream); ok {
-			if s.GetReader() != nil {
-				msg := stream{item.Key, s.GetReader().Info().UID}
+		if st, ok := item.Val.(*rtmp.Stream); ok {
+			if reader := st.GetReader(); reader != nil {
+				msg := stream{item.Key, reader.Info().UID}
 				msgs.Publishers = append(msgs.Publishers, msg)
 			}
 		}
 	}
 
 	for item := range rtmpStream.GetStreams().IterBuffered() {
-		ws := item.Val.(*rtmp.Stream).GetWs()
-		for s := range ws.IterBuffered() {
-			if pw, ok := s.Val.(*rtmp.PackWriterCloser); ok {
-				if pw.GetWriter() != nil {
-					msg := stream{item.Key, pw.GetWriter().Info().UID}
-					msgs.Players = append(msgs.Players, msg)
-				}
+		st, ok := item.Val.(*rtmp.Stream)
+		if !ok || st == nil {
+			continue
+		}
+		for _, pw := range st.GetWs() {
+			if pw == nil {
+				continue
+			}
+			if w := pw.GetWriter(); w != nil {
+				msg := stream{item.Key, w.Info().UID}
+				msgs.Players = append(msgs.Players, msg)
 			}
 		}
 	}
@@ -120,10 +124,14 @@ type FLVWriter struct {
 	av.RWBaser
 	app, title, url string
 	buf             []byte
-	closed          bool
 	closedChan      chan struct{}
+	closeOnce       sync.Once
 	ctx             http.ResponseWriter
-	packetQueue     chan av.Packet
+	flusher         http.Flusher
+	packetQueue     *pktqueue.Queue
+
+	mu     sync.Mutex
+	minGen uint64
 }
 
 func NewFLVWriter(app, title, url string, ctx http.ResponseWriter) *FLVWriter {
@@ -136,138 +144,134 @@ func NewFLVWriter(app, title, url string, ctx http.ResponseWriter) *FLVWriter {
 		RWBaser:     av.NewRWBaser(time.Second * 10),
 		closedChan:  make(chan struct{}),
 		buf:         make([]byte, headerLen),
-		packetQueue: make(chan av.Packet, maxQueueNum),
+		packetQueue: pktqueue.New(maxQueueNum),
+	}
+	if f, ok := ctx.(http.Flusher); ok {
+		ret.flusher = f
 	}
 
 	ret.ctx.Write([]byte{0x46, 0x4c, 0x56, 0x01, 0x05, 0x00, 0x00, 0x00, 0x09})
 	pio.PutI32BE(ret.buf[:4], 0)
 	ret.ctx.Write(ret.buf[:4])
-	go func() {
-		err := ret.SendPacket()
-		if err != nil {
-			glog.Errorln("SendPacket error:", err)
-			ret.closed = true
-		}
-	}()
+	// Send the FLV header immediately so the player starts parsing right away
+	// instead of waiting for the response buffer to fill.
+	ret.flush()
+	go ret.sendLoop()
 	return ret
 }
 
-func (self *FLVWriter) DropPacket(pktQue chan av.Packet, info av.Info) {
-	glog.Errorf("[%v] packet queue max!!!", info)
-	for i := 0; i < maxQueueNum-84; i++ {
-		tmpPkt, ok := <-pktQue
-		if ok {
-			// try to don't drop audio
-			if tmpPkt.IsAudio {
-				glog.Infoln("insert audio to queue")
-				if len(pktQue) > maxQueueNum-2 {
-					<-pktQue
-				} else {
-					pktQue <- tmpPkt
-				}
-			}
-
-			if tmpPkt.IsVideo {
-				videoPkt, _ := tmpPkt.Header.(av.VideoPacketHeader)
-				if len(pktQue) > maxQueueNum-10 {
-					<-pktQue
-				}
-				// dont't drop sps config and dont't drop key frame
-				if videoPkt.IsSeq() || videoPkt.IsKeyFrame() {
-					glog.Infoln("insert keyframe to queue")
-					pktQue <- tmpPkt
-				}
-			}
-
-		}
-
+func (self *FLVWriter) flush() {
+	if self.flusher != nil {
+		self.flusher.Flush()
 	}
-	glog.Infoln("packet queue len: ", len(pktQue))
 }
 
+// Write enqueues p without blocking. When the viewer cannot keep up the queue
+// sheds the oldest expendable packets but always keeps metadata, the sequence
+// headers and a key frame so the viewer can still start decoding.
 func (self *FLVWriter) Write(p av.Packet) error {
-	if !self.closed {
-		if len(self.packetQueue) >= maxQueueNum-24 {
-			self.DropPacket(self.packetQueue, self.Info())
-		} else {
-			self.packetQueue <- p
-		}
-		return nil
-	} else {
-		return errors.New("closed")
-	}
-
+	return self.packetQueue.Push(p)
 }
 
-// func (self *FLVWriter) Write(p av.Packet) error {
+// ResetQueue discards packets buffered for the previous publisher and makes
+// sure none of its residual packets can be sent afterwards.
+func (self *FLVWriter) ResetQueue(generation uint64) {
+	self.packetQueue.Reset()
+	if generation != 0 {
+		self.mu.Lock()
+		if generation > self.minGen {
+			self.minGen = generation
+		}
+		self.mu.Unlock()
+		self.packetQueue.DropPacketsBeforeGeneration(generation)
+	}
+	// A migrated viewer is a new consumer for FLV framing: rebase timestamps
+	// already handled by CalcBaseTimestamp in the stream.
+}
+
+func (self *FLVWriter) sendLoop() {
+	if err := self.SendPacket(); err != nil {
+		glog.Errorln("SendPacket error:", err)
+	}
+}
+
+// SendPacket drains the queue and writes FLV tags until the queue is closed.
 func (self *FLVWriter) SendPacket() error {
 	for {
-		p, ok := <-self.packetQueue
-		if ok {
-			self.RWBaser.SetPreTime()
-			h := self.buf[:headerLen]
-			typeID := av.TAG_VIDEO
-			if !p.IsVideo {
-				if p.IsMetadata {
-					var err error
-					typeID = av.TAG_SCRIPTDATAAMF0
-					p.Data, err = amf.MetaDataReform(p.Data, amf.DEL)
-					if err != nil {
-						return err
-					}
-				} else {
-					typeID = av.TAG_AUDIO
-				}
-			}
-			dataLen := len(p.Data)
-			timestamp := p.TimeStamp
-			timestamp += self.BaseTimeStamp()
-			self.RWBaser.RecTimeStamp(timestamp, uint32(typeID))
-
-			preDataLen := dataLen + headerLen
-			timestampbase := timestamp & 0xffffff
-			timestampExt := timestamp >> 24 & 0xff
-
-			pio.PutU8(h[0:1], uint8(typeID))
-			pio.PutI24BE(h[1:4], int32(dataLen))
-			pio.PutI24BE(h[4:7], int32(timestampbase))
-			pio.PutU8(h[7:8], uint8(timestampExt))
-
-			if _, err := self.ctx.Write(h); err != nil {
-				return err
-			}
-
-			if _, err := self.ctx.Write(p.Data); err != nil {
-				return err
-			}
-
-			pio.PutI32BE(h[:4], int32(preDataLen))
-			if _, err := self.ctx.Write(h[:4]); err != nil {
-				return err
-			}
-		} else {
-			return errors.New("closed")
+		p, err := self.packetQueue.Pop()
+		if err != nil {
+			return nil
 		}
+		self.mu.Lock()
+		minGen := self.minGen
+		self.mu.Unlock()
+		if p.Generation != 0 && p.Generation < minGen {
+			// Residual packet of a publisher this viewer was migrated away
+			// from: never write it to the new stream.
+			continue
+		}
+		self.RWBaser.SetPreTime()
+		h := self.buf[:headerLen]
+		typeID := av.TAG_VIDEO
+		if !p.IsVideo {
+			if p.IsMetadata {
+				typeID = av.TAG_SCRIPTDATAAMF0
+				reformed, rerr := amf.MetaDataReform(p.Data, amf.DEL)
+				if rerr != nil {
+					// A malformed metadata tag must not kill the whole viewer:
+					// skip it and keep delivering frames.
+					glog.Errorf("[%v] skip malformed metadata: %v", self.Info(), rerr)
+					continue
+				}
+				p.Data = reformed
+			} else {
+				typeID = av.TAG_AUDIO
+			}
+		}
+		dataLen := len(p.Data)
+		timestamp := p.TimeStamp
+		timestamp += self.BaseTimeStamp()
+		self.RWBaser.RecTimeStamp(timestamp, uint32(typeID))
 
+		preDataLen := dataLen + headerLen
+		timestampbase := timestamp & 0xffffff
+		timestampExt := timestamp >> 24 & 0xff
+
+		pio.PutU8(h[0:1], uint8(typeID))
+		pio.PutI24BE(h[1:4], int32(dataLen))
+		pio.PutI24BE(h[4:7], int32(timestampbase))
+		pio.PutU8(h[7:8], uint8(timestampExt))
+
+		if _, err := self.ctx.Write(h); err != nil {
+			self.Close(err)
+			return err
+		}
+		if _, err := self.ctx.Write(p.Data); err != nil {
+			self.Close(err)
+			return err
+		}
+		pio.PutI32BE(h[:4], int32(preDataLen))
+		if _, err := self.ctx.Write(h[:4]); err != nil {
+			self.Close(err)
+			return err
+		}
+		self.flush()
 	}
-
-	return nil
 }
 
 func (self *FLVWriter) Wait() {
-	select {
-	case <-self.closedChan:
-		return
-	}
+	<-self.closedChan
 }
 
-func (self *FLVWriter) Close(error) {
-	glog.Infoln("http flv closed")
-	if !self.closed {
-		close(self.packetQueue)
+// Close is idempotent and safe to call concurrently from the sending loop, the
+// liveness checker and stream teardown.
+func (self *FLVWriter) Close(err error) {
+	self.closeOnce.Do(func() {
+		glog.Infoln("http flv closed")
+		self.packetQueue.Close()
+		// Unblock the waiting HTTP handler.
 		close(self.closedChan)
-	}
-	self.closed = true
+	})
 }
 
 func (self *FLVWriter) Info() (ret av.Info) {

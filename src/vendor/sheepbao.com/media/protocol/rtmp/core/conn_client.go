@@ -274,6 +274,12 @@ func (self *ConnClient) Read(c *ChunkStream) (err error) {
 	return self.conn.Read(c)
 }
 
+// Flush flushes buffered output. Write does not flush on its own, so a media
+// sender that writes tags back to back can batch several tags and flush once.
+func (self *ConnClient) Flush() error {
+	return self.conn.Flush()
+}
+
 func (self *ConnClient) GetInfo() (app string, name string, url string) {
 	app = self.app
 	name = self.title
